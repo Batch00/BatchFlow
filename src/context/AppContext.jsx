@@ -1065,22 +1065,31 @@ export function AppProvider({ children }) {
 
   const moveSubcategory = useCallback(async (categoryId, fromSubId, toSubId) => {
     if (blocked()) return
-    setCategories(prev => prev.map(c => {
-      if (c.id !== categoryId) return c
-      const subs = [...c.subcategories]
-      const fromIdx = subs.findIndex(s => s.id === fromSubId)
-      const toIdx = subs.findIndex(s => s.id === toSubId)
-      if (fromIdx === -1 || toIdx === -1) return c
-      const [item] = subs.splice(fromIdx, 1)
-      subs.splice(toIdx, 0, item)
-      // Fire-and-forget sort_order updates for all subs in the new order
-      subs.forEach((s, i) =>
-        supabase.from('subcategories').update({ sort_order: i })
-          .eq('id', s.id).eq('user_id', user.id) // defense-in-depth
-      )
-      return { ...c, subcategories: subs }
-    }))
-  }, [user])
+    const previous = categories.find(c => c.id === categoryId)?.subcategories
+    if (!previous) return
+    const fromIdx = previous.findIndex(s => s.id === fromSubId)
+    const toIdx = previous.findIndex(s => s.id === toSubId)
+    if (fromIdx === -1 || toIdx === -1) return
+
+    const subs = [...previous]
+    const [item] = subs.splice(fromIdx, 1)
+    subs.splice(toIdx, 0, item)
+    setCategories(prev => prev.map(c => c.id === categoryId ? { ...c, subcategories: subs } : c)) // optimistic
+
+    // Supabase queries are lazy: nothing is sent until they are awaited
+    const results = await Promise.all(
+      subs.map((s, i) => supabase.from('subcategories').update({ sort_order: i })
+        .eq('id', s.id).eq('user_id', user.id)) // defense-in-depth
+    )
+    const error = results.find(r => r.error)?.error
+    if (error) {
+      console.error('Failed to reorder subcategories:', error)
+      // Roll back, unless the list has changed again since this move
+      setCategories(prev => prev.map(c =>
+        c.id === categoryId && c.subcategories === subs ? { ...c, subcategories: previous } : c
+      ))
+    }
+  }, [user, categories])
 
   // ── Clear month data ──────────────────────────────────────────────────────────
 
