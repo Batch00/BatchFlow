@@ -23,7 +23,7 @@ export default function Auth() {
     setError('')
     setDemoLoading(true)
     const { error } = await signInAsDemo()
-    if (error) setError(error.message)
+    if (error) setError('Demo unavailable. Try again.')
     setDemoLoading(false)
   }
 
@@ -90,7 +90,7 @@ export default function Auth() {
           </div>
         </div>
 
-        {import.meta.env.VITE_DEMO_EMAIL && (
+        {import.meta.env.VITE_DEMO_USER_ID && (
           <div className="mt-4">
             <div className="relative flex items-center">
               <div className="flex-1 border-t border-slate-200 dark:border-slate-700" />
