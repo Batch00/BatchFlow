@@ -19,3 +19,8 @@ verify_jwt = false
 
 [functions.refresh-demo-data]
 verify_jwt = false
+
+# Called by signed-out visitors, so there is no JWT to verify. The function
+# checks the Origin header and only ever returns a token for the demo account.
+[functions.demo-login]
+verify_jwt = false

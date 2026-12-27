@@ -37,16 +37,32 @@ export function AuthProvider({ children }) {
   const signIn = (email, password) =>
     supabase.auth.signInWithPassword({ email, password })
 
-  const signInAsDemo = () =>
-    supabase.auth.signInWithPassword({
-      email: import.meta.env.VITE_DEMO_EMAIL,
-      password: import.meta.env.VITE_DEMO_PASSWORD,
-    })
+  // The demo-login Edge Function creates a one-time token for the demo account, so
+  // no demo credential ships in the app.
+  const signInAsDemo = async () => {
+    // A second demo sign-in landing between the two calls replaces the token, so
+    // one failed exchange is worth a retry with a new one.
+    for (let attempt = 1; ; attempt++) {
+      const { data, error } = await supabase.functions.invoke('demo-login', { method: 'POST' })
+      if (error) return { error }
+      if (!data?.token_hash) return { error: new Error(data?.error ?? 'demo-login returned no token') }
+
+      const { error: verifyError } = await supabase.auth.verifyOtp({
+        token_hash: data.token_hash,
+        type: 'email',
+      })
+      if (!verifyError) return { error: null }
+      console.warn(`Demo sign-in attempt ${attempt} failed: ${verifyError.message}`)
+      if (attempt === 2) return { error: verifyError }
+    }
+  }
 
   // signUp is intentionally absent — account creation is invite-only.
   // New users are created exclusively via the admin invite flow in Settings.
 
-  const signOut = () => supabase.auth.signOut()
+  // Every visitor shares the demo account, and the default scope would end all of
+  // their sessions.
+  const signOut = () => supabase.auth.signOut(isDemoMode ? { scope: 'local' } : undefined)
 
   const updateEmail = (newEmail) =>
     supabase.auth.updateUser({ email: newEmail })

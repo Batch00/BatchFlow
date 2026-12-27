@@ -117,9 +117,10 @@ Create a `.env` file in the project root:
 VITE_SUPABASE_URL=your_supabase_project_url
 VITE_SUPABASE_ANON_KEY=your_supabase_anon_key
 VITE_ADMIN_EMAIL=your_admin_email_address
+VITE_DEMO_USER_ID=your_demo_user_id
 ```
 
-`VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` are in your Supabase project under **Settings -> API**. `VITE_ADMIN_EMAIL` is the email address of the account that has access to the admin invite panel in Settings.
+`VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` are in your Supabase project under **Settings -> API**. `VITE_ADMIN_EMAIL` is the email address of the account that has access to the admin invite panel in Settings. `VITE_DEMO_USER_ID` is optional: it is the user id of the read-only demo account, and the demo button only shows when it is set.
 
 ### 3. Start the dev server
 
@@ -147,11 +148,20 @@ Open [http://localhost:5173](http://localhost:5173).
    - `VITE_SUPABASE_URL`
    - `VITE_SUPABASE_ANON_KEY`
    - `VITE_ADMIN_EMAIL`
+   - `VITE_DEMO_USER_ID` (optional, shows the demo button)
 4. Deploy - Vercel detects Vite automatically; no custom build settings required
 
 Every subsequent push to `main` deploys to production automatically.
 
-The three Supabase Edge Functions (`admin-invite`, `admin-list-users`, `admin-revoke`) are deployed separately via the Supabase CLI and are not part of the Vercel build. See `supabase/functions/` for their source.
+The Supabase Edge Functions (`admin-invite`, `admin-list-users`, `admin-revoke`, `refresh-demo-data`, `demo-login`) are deployed separately via the Supabase CLI and are not part of the Vercel build. See `supabase/functions/` for their source.
+
+### Demo sign-in
+
+The demo button calls the `demo-login` Edge Function, which returns a one-time sign-in token for the read-only demo account, so no demo email or password is in the app. To use it in your own project, set the demo email, user id and allowed origins at the top of `supabase/functions/demo-login/index.ts`, and deploy the function before the app. To confirm the database refuses writes from the demo account, run:
+
+```bash
+node --env-file=.env scripts/check-demo-readonly.mjs
+```
 
 ---
 
@@ -193,7 +203,9 @@ supabase/
 └── functions/
     ├── admin-invite/         # Edge Function: send invite email via service role key
     ├── admin-list-users/     # Edge Function: list non-admin users with invite status
-    └── admin-revoke/         # Edge Function: delete a user account
+    ├── admin-revoke/         # Edge Function: delete a user account
+    ├── demo-login/           # Edge Function: one-time token for the demo sign-in button
+    └── refresh-demo-data/    # Edge Function: top up the demo account's data (admin only)
 ```
 
 ---
