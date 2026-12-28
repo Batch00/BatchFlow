@@ -7,7 +7,12 @@ import { getMonthKey } from '../utils/formatters'
 import { loadData, saveData, removeData } from '../utils/storage'
 import { getMissingOccurrences, getRuleFieldsForRow } from '../utils/recurringUtils'
 import { fetchAll } from '../utils/fetchAll'
-import { saveErrorText } from '../utils/saveErrors'
+import { FRESH_READ_HEADER } from '../utils/freshRead'
+import { isNoReply, saveErrorText, NO_ROW_ERROR } from '../utils/saveErrors'
+import { createSaveQueue } from '../utils/saveQueue'
+import {
+  editKey, makeEdit, applyEdits, withAmount, isSameAmount, getUnfinishedEdits,
+} from '../utils/budgetEdits'
 import { TABLES, COLUMNS, buildBackupV2, validateBackup, convertV1ToV2, remapIds } from '../utils/backup'
 
 const AppContext = createContext(null)
@@ -139,6 +144,50 @@ function dbToBudgets(planRows) {
   return budgets
 }
 
+// ── Reads and writes shared by several mutations ─────────────────────────────
+
+// Makes a query skip the service worker's offline copy. For reloads after a failed save.
+const freshRead = (query) => query.setHeader(FRESH_READ_HEADER, '1')
+
+const budgetAmountColumn = (edit) => (edit.kind === 'category' ? 'category_id' : 'subcategory_id')
+
+// Saves one planned amount without ever deleting it first. Upsert is not possible
+// because the unique indexes on budget_plans are partial. Returns the error, or null.
+async function writeBudgetAmount(userId, edit) {
+  const update = () => supabase.from('budget_plans')
+    .update({ planned_amount: edit.amount })
+    .eq('user_id', userId).eq('month_key', edit.monthKey).eq(budgetAmountColumn(edit), edit.id)
+    .select('id')
+
+  const first = await update()
+  if (first.error) return first.error
+  if (first.data.length > 0) return null
+
+  const { error } = await supabase.from('budget_plans').insert({
+    user_id: userId,
+    month_key: edit.monthKey,
+    category_id: null,
+    subcategory_id: null,
+    [budgetAmountColumn(edit)]: edit.id,
+    planned_amount: edit.amount,
+  })
+  if (error?.code !== '23505') return error ?? null
+
+  // Unique violation: another tab or device added the row in the meantime
+  const second = await update()
+  if (second.error) return second.error
+  return second.data.length > 0 ? null : NO_ROW_ERROR
+}
+
+// Returns the saved amount, null when there is none, or undefined if it can't be read
+async function readBudgetAmount(userId, edit) {
+  const { data, error } = await freshRead(supabase.from('budget_plans')
+    .select('planned_amount')
+    .eq('user_id', userId).eq('month_key', edit.monthKey).eq(budgetAmountColumn(edit), edit.id))
+  if (error) return undefined
+  return data.length > 0 ? parseFloat(data[0].planned_amount) : null
+}
+
 // ── Provider ──────────────────────────────────────────────────────────────────
 
 export function AppProvider({ children }) {
@@ -158,10 +207,15 @@ export function AppProvider({ children }) {
   // Every mutation ends a failure here: the raw error goes to the console, the user
   // sees one plain message, and the caller gets false. `action` keeps repeats of the
   // same failure to one message. `quiet` is for callers that show their own message.
+  // `reload` re-reads what the save touched, so the screen shows what is really saved.
+  // `partial` means some steps were saved, so the user must know if that reload fails.
   const { showError } = useErrorToast()
-  const failSave = useCallback((action, problem, error, { quiet = false } = {}) => {
+  const failSave = useCallback(async (action, problem, error, { quiet = false, reload, partial = false } = {}) => {
     console.error(`${problem}:`, error)
     if (!quiet) showError(action, saveErrorText(problem, error))
+    if (reload && !(await reload()) && partial && !quiet) {
+      showError(action, `${problem} completely. Reload the page when you're back online to see what was saved.`)
+    }
     return false
   }, [showError])
 
@@ -232,19 +286,89 @@ export function AppProvider({ children }) {
 
   const isDark = theme === 'dark'
 
+  // ── Budget state ─────────────────────────────────────────────────────────────
+  // See the Budgets section below for how these work together.
+
+  const userIdRef = useRef(null)
+  useEffect(() => { userIdRef.current = user?.id ?? null }, [user?.id])
+
+  const savedBudgetsRef = useRef({})        // what the database holds, as far as we know
+  const budgetEditsRef = useRef(new Map())  // edits that are not saved yet
+  const budgetQueueRef = useRef(null)
+  budgetQueueRef.current ??= createSaveQueue()
+
+  const showBudgets = useCallback((userId) => {
+    if (userIdRef.current !== userId) return
+    const edits = [...budgetEditsRef.current.values()]
+    if (edits.length > 0) saveData(`unsavedBudget:${userId}`, edits)
+    else removeData(`unsavedBudget:${userId}`)
+    setBudgets(applyEdits(savedBudgetsRef.current, edits))
+  }, [])
+
+  // Replaces one month of the saved budgets, or removes it when `month` is undefined
+  const setSavedMonth = useCallback((userId, monthKey, month) => {
+    if (userIdRef.current !== userId) return
+    const next = { ...savedBudgetsRef.current }
+    if (month) next[monthKey] = month
+    else delete next[monthKey]
+    savedBudgetsRef.current = next
+    showBudgets(userId)
+  }, [showBudgets])
+
+  // True from the moment the page starts to close until it is shown again
+  const leavingRef = useRef(false)
+  useEffect(() => {
+    const leave = () => { leavingRef.current = true }
+    const stay = () => { leavingRef.current = false }
+    window.addEventListener('beforeunload', leave)
+    window.addEventListener('pagehide', leave)
+    window.addEventListener('pageshow', stay)
+    return () => {
+      window.removeEventListener('beforeunload', leave)
+      window.removeEventListener('pagehide', leave)
+      window.removeEventListener('pageshow', stay)
+    }
+  }, [])
+
+  // ── Reloads after a failed save ──────────────────────────────────────────────
+  // Each one replaces part of the local state with what the database really holds.
+  // They return true, or false when the read failed and nothing was changed.
+
+  const reloadBudgets = useCallback(async () => {
+    const { data, error } = await fetchAll(() => freshRead(supabase
+      .from('budget_plans').select('*').eq('user_id', user.id).order('month_key').order('id')))
+    if (error) { console.error('Failed to reload budgets:', error); return false }
+    if (userIdRef.current !== user.id) return false
+    savedBudgetsRef.current = dbToBudgets(data)
+    showBudgets(user.id)
+    return true
+  }, [user, showBudgets])
+
+  const reloadPaycheckPlans = useCallback(async () => {
+    const { data, error } = await fetchAll(() => freshRead(supabase
+      .from('paycheck_plans').select('*').eq('user_id', user.id).order('date').order('id')))
+    if (error) { console.error('Failed to reload paycheck plans:', error); return false }
+    setPaycheckPlans(data.map(dbToPaycheckPlan))
+    return true
+  }, [user])
+
   // ── refreshTransactions ──────────────────────────────────────────────────────
   // Re-fetches all transactions from Supabase and replaces local state.
   // Called by the Dashboard on mount to guarantee fresh data.
+  // `fresh` skips the offline copy, for reloads after a failed save.
   // Returns the fetched transactions, or null if the query failed.
 
-  const refreshTransactions = useCallback(async () => {
+  const refreshTransactions = useCallback(async ({ fresh: skipOfflineCopy = false } = {}) => {
     if (!user) return null
-    const { data: txRows, error } = await fetchAll(() => supabase
-      .from('transactions')
-      .select('*, transaction_splits(*)')
-      .eq('user_id', user.id)
-      .order('date', { ascending: false })
-      .order('id'))
+    const { data: txRows, error } = await fetchAll(() => {
+      const query = supabase
+        .from('transactions')
+        .select('*, transaction_splits(*)')
+        .eq('user_id', user.id)
+        .order('date', { ascending: false })
+        .order('id')
+      return skipOfflineCopy ? freshRead(query) : query
+    })
     if (error) { console.error('refreshTransactions query error:', error); return null }
     const fresh = txRows.map(dbToTransaction)
     setTransactions(fresh)
@@ -373,6 +497,8 @@ export function AppProvider({ children }) {
       // Logged out — clear all data
       setCategories([])
       setTransactions([])
+      savedBudgetsRef.current = {}
+      budgetEditsRef.current.clear()
       setBudgets({})
       setRecurringRules([])
       setPaycheckPlans([])
@@ -490,7 +616,12 @@ export function AppProvider({ children }) {
 
       setCategories(cats)
       setTransactions(mappedTxns)
-      setBudgets(dbToBudgets(planRows ?? []))
+      // Amounts that were still being saved when the app was last closed
+      const unfinished = readOnlyRef.current ? [] : getUnfinishedEdits(
+        loadData(`unsavedBudget:${user.id}`, []), dbToBudgets(planRows ?? []), cats)
+      savedBudgetsRef.current = dbToBudgets(planRows ?? [])
+      showBudgets(user.id)
+      for (const { monthKey, kind, id, amount } of unfinished) setAmountRef.current({ monthKey, kind, id, amount })
       setRecurringRules(mappedRules)
       setPaycheckPlans(mappedPaychecks)
       setLoading(false)
@@ -900,100 +1031,86 @@ export function AppProvider({ children }) {
   }, [user])
 
   // ── Budgets ───────────────────────────────────────────────────────────────────
-  // Budget writes use an optimistic update so typing into budget fields feels instant.
-  // We use DELETE + INSERT instead of upsert to avoid issues with partial unique indexes.
+  // The screen shows `savedBudgets` with the unsaved edits on top (utils/budgetEdits),
+  // so typing feels instant and a failed save falls back to what is really saved.
+  // Every budget write goes through one queue: replies cannot arrive out of order, and
+  // copying, resetting or clearing a month waits for the amounts typed before it.
+  // Unsaved edits are also kept in localStorage until the database confirms them, so
+  // closing the app in the middle of a save does not lose them (see loadAll).
 
-  const setBudgetAmount = useCallback(async (monthKey, categoryId, amount) => {
-    if (blocked()) return
-    // Optimistic update
-    setBudgets(prev => ({
-      ...prev,
-      [monthKey]: {
-        planned: { ...(prev[monthKey]?.planned ?? {}), [categoryId]: amount },
-        subcategoryPlanned: prev[monthKey]?.subcategoryPlanned ?? {},
-      },
-    }))
+  const setAmount = useCallback((target) => {
+    if (blocked()) return Promise.resolve(false)
+    const userId = user.id
+    const key = editKey(target)
+    const newEdit = makeEdit(savedBudgetsRef.current, budgetEditsRef.current.get(key), target)
+    budgetEditsRef.current.set(key, newEdit)
+    showBudgets(userId)
 
-    await supabase.from('budget_plans').delete()
-      .eq('user_id', user.id).eq('month_key', monthKey).eq('category_id', categoryId)
+    return budgetQueueRef.current.save(key, newEdit, async (edit) => {
+      const error = await writeBudgetAmount(userId, edit)
+      let stored = error ? undefined : edit.amount
+      if (error && leavingRef.current) {
+        // The page is closing, which cancels the request. Leave the edit stored for the
+        // next load, and only report the failure if the page turns out to stay open.
+        await new Promise(resolve => setTimeout(resolve, 2000))
+        leavingRef.current = false
+      }
+      // With no reply the write may still have landed, so look before undoing it
+      if (isNoReply(error)) stored = await readBudgetAmount(userId, edit)
+      const ok = stored !== undefined && isSameAmount(stored, edit.amount)
 
-    const { error } = await supabase.from('budget_plans').insert({
-      user_id: user.id,
-      month_key: monthKey,
-      category_id: categoryId,
-      subcategory_id: null,
-      planned_amount: amount,
+      if (userIdRef.current !== userId) return ok
+      if (stored !== undefined) savedBudgetsRef.current = withAmount(savedBudgetsRef.current, edit, stored)
+      const isNewest = budgetEditsRef.current.get(key) === edit
+      if (isNewest) budgetEditsRef.current.delete(key)
+      showBudgets(userId)
+
+      if (ok) return true
+      // A newer amount is about to be saved, so only that one's result matters
+      return failSave('save-budget-amount', "Couldn't save the budget amount", error, { quiet: !isNewest })
     })
-    if (error) console.error('Failed to set budget amount:', error)
-  }, [user])
+  }, [user, showBudgets, failSave])
 
-  const setSubcategoryBudgetAmount = useCallback(async (monthKey, subcategoryId, amount) => {
-    if (blocked()) return
-    // Optimistic update
-    setBudgets(prev => ({
-      ...prev,
-      [monthKey]: {
-        planned: prev[monthKey]?.planned ?? {},
-        subcategoryPlanned: { ...(prev[monthKey]?.subcategoryPlanned ?? {}), [subcategoryId]: amount },
-      },
-    }))
+  // loadAll runs before setAmount is defined
+  const setAmountRef = useRef(null)
+  setAmountRef.current = setAmount
 
-    await supabase.from('budget_plans').delete()
-      .eq('user_id', user.id).eq('month_key', monthKey).eq('subcategory_id', subcategoryId)
+  const setBudgetAmount = useCallback((monthKey, categoryId, amount) =>
+    setAmount({ monthKey, kind: 'category', id: categoryId, amount }), [setAmount])
 
-    const { error } = await supabase.from('budget_plans').insert({
-      user_id: user.id,
-      month_key: monthKey,
-      category_id: null,
-      subcategory_id: subcategoryId,
-      planned_amount: amount,
-    })
-    if (error) console.error('Failed to set subcategory budget amount:', error)
-  }, [user])
+  const setSubcategoryBudgetAmount = useCallback((monthKey, subcategoryId, amount) =>
+    setAmount({ monthKey, kind: 'subcategory', id: subcategoryId, amount }), [setAmount])
 
   const getMonthBudget = useCallback((monthKey) => {
     return budgets[monthKey] ?? { planned: {}, subcategoryPlanned: {} }
   }, [budgets])
 
   const resetMonthBudget = useCallback(async (monthKey) => {
-    if (blocked()) return
-    const { error } = await supabase.from('budget_plans').delete()
-      .eq('user_id', user.id).eq('month_key', monthKey)
-    if (error) { console.error('Failed to reset month budget:', error); return }
-    setBudgets(prev => { const next = { ...prev }; delete next[monthKey]; return next })
-  }, [user])
+    if (blocked()) return false
+    return budgetQueueRef.current.runAlone(async () => {
+      const { error } = await supabase.from('budget_plans').delete()
+        .eq('user_id', user.id).eq('month_key', monthKey)
+      if (error) {
+        return failSave('reset-budget', "Couldn't reset the budget", error, { reload: reloadBudgets })
+      }
+      setSavedMonth(user.id, monthKey, undefined)
+      return true
+    })
+  }, [user, failSave, reloadBudgets, setSavedMonth])
 
+  // public.copy_budget (supabase/copy_budget.sql) replaces the target month in one
+  // transaction, so a failure leaves it exactly as it was.
   const copyBudget = useCallback(async (fromKey, toKey) => {
-    if (blocked()) return
-    const source = budgets[fromKey]
-    if (!source) return
-
-    // Build the flat rows to copy
-    const inserts = [
-      ...Object.entries(source.planned ?? {}).map(([catId, amt]) => ({
-        user_id: user.id, month_key: toKey, category_id: catId, subcategory_id: null, planned_amount: amt,
-      })),
-      ...Object.entries(source.subcategoryPlanned ?? {}).map(([subId, amt]) => ({
-        user_id: user.id, month_key: toKey, category_id: null, subcategory_id: subId, planned_amount: amt,
-      })),
-    ]
-
-    // Delete target month's existing plans then insert copies
-    await supabase.from('budget_plans').delete().eq('user_id', user.id).eq('month_key', toKey)
-
-    if (inserts.length > 0) {
-      const { error } = await supabase.from('budget_plans').insert(inserts)
-      if (error) { console.error('Failed to copy budget plans:', error); return }
-    }
-
-    setBudgets(prev => ({
-      ...prev,
-      [toKey]: {
-        planned: { ...source.planned },
-        subcategoryPlanned: { ...source.subcategoryPlanned },
-      },
-    }))
-  }, [user, budgets])
+    if (blocked()) return false
+    return budgetQueueRef.current.runAlone(async () => {
+      const { data, error } = await supabase.rpc('copy_budget', { from_month: fromKey, to_month: toKey })
+      if (error) {
+        return failSave('copy-budget', "Couldn't copy the budget", error, { reload: reloadBudgets })
+      }
+      setSavedMonth(user.id, toKey, dbToBudgets(data)[toKey])
+      return true
+    })
+  }, [user, failSave, reloadBudgets, setSavedMonth])
 
   // ── Categories ────────────────────────────────────────────────────────────────
 
@@ -1136,34 +1253,45 @@ export function AppProvider({ children }) {
     // Deletes all transactions and budget plans for a single month.
     // transaction_splits cascade-delete from the DB schema.
     // `date` is a date column, so filter by range (LIKE is not valid on it).
-    // Returns { error }; local state is only updated when every delete succeeded.
+    // Returns { error, reloaded }. If a step fails, the data is reloaded so the screen
+    // shows what is left; `reloaded` is false when that failed too.
     const [y, m] = monthKey.split('-').map(Number)
     const monthStart = `${monthKey}-01`
     const nextMonthStart = m === 12
       ? `${y + 1}-01-01`
       : `${y}-${String(m + 1).padStart(2, '0')}-01`
 
-    const { error: txErr } = await supabase.from('transactions').delete()
-      .eq('user_id', user.id)
-      .gte('date', monthStart)
-      .lt('date', nextMonthStart)
-    if (txErr) { console.error('Failed to clear month transactions:', txErr); return { error: txErr } }
+    const fail = async (step, error) => {
+      console.error(`Failed to clear month ${step}:`, error)
+      const results = await Promise.all([
+        refreshTransactions({ fresh: true }), reloadBudgets(), reloadPaycheckPlans(),
+      ])
+      return { error, reloaded: results.every(Boolean) }
+    }
 
-    const { error: planErr } = await supabase.from('budget_plans').delete()
-      .eq('user_id', user.id)
-      .eq('month_key', monthKey)
-    if (planErr) { console.error('Failed to clear month budget plans:', planErr); return { error: planErr } }
+    return budgetQueueRef.current.runAlone(async () => {
+      const { error: txErr } = await supabase.from('transactions').delete()
+        .eq('user_id', user.id)
+        .gte('date', monthStart)
+        .lt('date', nextMonthStart)
+      if (txErr) return fail('transactions', txErr)
 
-    const { error: paycheckErr } = await supabase.from('paycheck_plans').delete()
-      .eq('user_id', user.id)
-      .eq('month_key', monthKey)
-    if (paycheckErr) { console.error('Failed to clear month paycheck plans:', paycheckErr); return { error: paycheckErr } }
+      const { error: planErr } = await supabase.from('budget_plans').delete()
+        .eq('user_id', user.id)
+        .eq('month_key', monthKey)
+      if (planErr) return fail('budget plans', planErr)
 
-    setTransactions(prev => prev.filter(t => !t.date?.startsWith(monthKey)))
-    setBudgets(prev => { const next = { ...prev }; delete next[monthKey]; return next })
-    setPaycheckPlans(prev => prev.filter(p => p.monthKey !== monthKey))
-    return { error: null }
-  }, [user])
+      const { error: paycheckErr } = await supabase.from('paycheck_plans').delete()
+        .eq('user_id', user.id)
+        .eq('month_key', monthKey)
+      if (paycheckErr) return fail('paycheck plans', paycheckErr)
+
+      setTransactions(prev => prev.filter(t => !t.date?.startsWith(monthKey)))
+      setSavedMonth(user.id, monthKey, undefined)
+      setPaycheckPlans(prev => prev.filter(p => p.monthKey !== monthKey))
+      return { error: null }
+    })
+  }, [user, refreshTransactions, reloadBudgets, reloadPaycheckPlans, setSavedMonth])
 
   // ── Import all data (for Settings restore) ────────────────────────────────────
 

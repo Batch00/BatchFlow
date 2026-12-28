@@ -25,6 +25,14 @@ export default function BudgetEmptyState({ currentMonth, prevMonth, nextMonth, o
   // When both neighbors exist, let the user pick; default to prev (more natural)
   const [selectedSource, setSelectedSource] = useState(prevMonth ?? nextMonth)
 
+  const [copying, setCopying] = useState(false)
+  const copy = async (sourceKey) => {
+    if (copying) return
+    setCopying(true)
+    await onCopy(sourceKey)
+    setCopying(false)
+  }
+
   // Keep selectedSource valid if prevMonth/nextMonth change (e.g. month switch)
   const resolvedSource = bothNeighbors
     ? selectedSource
@@ -71,11 +79,12 @@ export default function BudgetEmptyState({ currentMonth, prevMonth, nextMonth, o
               budget to get you started — just adjust the amounts to match your plan.
             </p>
             <button
-              onClick={() => onCopy(resolvedSource)}
-              className="mt-8 w-full flex items-center justify-center gap-2 px-6 py-3.5 bg-indigo-600 text-white text-sm font-semibold rounded-xl hover:bg-indigo-700 active:bg-indigo-800 transition-colors shadow-sm"
+              onClick={() => copy(resolvedSource)}
+              disabled={copying}
+              className="disabled:opacity-60 mt-8 w-full flex items-center justify-center gap-2 px-6 py-3.5 bg-indigo-600 text-white text-sm font-semibold rounded-xl hover:bg-indigo-700 active:bg-indigo-800 transition-colors shadow-sm"
             >
               <Sparkles size={16} />
-              Copy {sourceLabel} Budget
+              {copying ? 'Copying...' : `Copy ${sourceLabel} Budget`}
             </button>
             <button
               onClick={onScratch}
@@ -114,11 +123,12 @@ export default function BudgetEmptyState({ currentMonth, prevMonth, nextMonth, o
             </div>
 
             <button
-              onClick={() => onCopy(selectedSource)}
-              className="mt-5 w-full flex items-center justify-center gap-2 px-6 py-3.5 bg-indigo-600 text-white text-sm font-semibold rounded-xl hover:bg-indigo-700 active:bg-indigo-800 transition-colors shadow-sm"
+              onClick={() => copy(selectedSource)}
+              disabled={copying}
+              className="disabled:opacity-60 mt-5 w-full flex items-center justify-center gap-2 px-6 py-3.5 bg-indigo-600 text-white text-sm font-semibold rounded-xl hover:bg-indigo-700 active:bg-indigo-800 transition-colors shadow-sm"
             >
               <Sparkles size={16} />
-              Copy {formatMonthLabel(selectedSource)} Budget
+              {copying ? 'Copying...' : `Copy ${formatMonthLabel(selectedSource)} Budget`}
             </button>
             <button
               onClick={onScratch}

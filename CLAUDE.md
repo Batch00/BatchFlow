@@ -54,6 +54,7 @@ src/
     └── Settings.jsx          # Install prompt, account, preferences, data export/import, admin invite panel
 
 supabase/
+├── copy_budget.sql           # copy_budget(): copies a month's budget in one transaction
 ├── demo_data.sql             # Demo account: read-only triggers + rolling monthly data
 ├── manual/                   # One-off SQL scripts, run by hand in the SQL editor
 └── functions/
@@ -88,7 +89,7 @@ supabase/
 
 **Over-budget rule** - the only condition that triggers red or an "over" flag anywhere in the app is `spent - planned > 0.01`. Never use raw `>` without the 0.01 guard. At-budget (spent === planned, including floating-point near-equals) must always be treated as fully on-budget, not over.
 
-**Budget writes** use optimistic updates - local state updates immediately, Supabase write is background. Budget plans use DELETE + INSERT (not upsert) to avoid partial unique-index conflicts.
+**Budget writes** show immediately and save in the background. `budgets` is the saved budgets (`savedBudgetsRef`) with the unsaved edits on top (`utils/budgetEdits.js`), so a failed save falls back to the saved amount without touching a newer edit. All budget writes go through one queue (`utils/saveQueue.js`), so they never overlap and the last value typed wins. An amount is an UPDATE, then an INSERT if no row matched, then an UPDATE again on a unique violation; never delete first, and never upsert, because the unique indexes are partial. Unsaved edits are kept in `batchflow:unsavedBudget:<user id>` until confirmed and are saved on the next load if the app was closed in the middle. `copyBudget` calls `public.copy_budget` (`supabase/copy_budget.sql`), which replaces the target month in one transaction and must be deployed before the app.
 
 **Default category seeding** - `seedDefaults()` in AppContext runs only when `catRows.length === 0` after `loadAll()`. It performs a fresh count query against the database before inserting to prevent duplicate seeding if `loadAll()` is called twice concurrently (which can happen during the invite redirect).
 
