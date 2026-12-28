@@ -443,9 +443,12 @@ export default function TransactionModal({ isOpen, onClose, editingTransaction =
       payload.recurringRuleId = null
     }
 
+    // The recurring cases below have their own message in the form. For the others the
+    // app-wide message is shown by the save itself.
+    const quiet = !!createdRule || !!editingTransaction?.recurringRuleId
     const saved = editingTransaction
-      ? await updateTransaction(recreatedRow?.id ?? editingTransaction.id, payload, recreatedRow)
-      : await addTransaction(payload)
+      ? await updateTransaction(recreatedRow?.id ?? editingTransaction.id, payload, recreatedRow, { quiet })
+      : await addTransaction(payload, { quiet })
     if (!saved && createdRule) {
       const removed = await deleteRecurringRule(createdRule.id)
       failSave(removed
@@ -458,6 +461,7 @@ export default function TransactionModal({ isOpen, onClose, editingTransaction =
       return
     }
     setSaving(false)
+    if (!saved) return
     onClose()
   }
 

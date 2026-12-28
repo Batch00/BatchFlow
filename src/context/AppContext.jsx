@@ -149,6 +149,25 @@ function dbToBudgets(planRows) {
 // Makes a query skip the service worker's offline copy. For reloads after a failed save.
 const freshRead = (query) => query.setHeader(FRESH_READ_HEADER, '1')
 
+// Inserts one row with an id made here. If no reply arrives the row may still have been
+// saved, so it is looked up by that id before the insert counts as failed. Otherwise a
+// retry would add it twice. Returns { data, error } like .select().single().
+async function insertRow(table, row) {
+  const id = crypto.randomUUID()
+  const { data, error } = await supabase.from(table).insert({ id, ...row }).select().single()
+  if (!isNoReply(error)) return { data, error }
+  const { data: found } = await freshRead(supabase.from(table).select('*').eq('id', id))
+  return found?.length > 0 ? { data: found[0], error: null } : { data: null, error }
+}
+
+// Runs an update and treats "no row matched" as an error. The query must not have a
+// .select() yet. Returns { error, ids } with the ids of the rows it changed.
+async function updateRows(query) {
+  const { data, error } = await query.select('id')
+  if (error) return { error, ids: [] }
+  return { error: data.length > 0 ? null : NO_ROW_ERROR, ids: data.map(r => r.id) }
+}
+
 const budgetAmountColumn = (edit) => (edit.kind === 'category' ? 'category_id' : 'subcategory_id')
 
 // Saves one planned amount without ever deleting it first. Upsert is not possible
@@ -425,6 +444,9 @@ export function AppProvider({ children }) {
     return () => { supabase.removeChannel(channel) }
   }, [user?.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  const reloadTransactions = useCallback(
+    async () => (await refreshTransactions({ fresh: true })) !== null, [refreshTransactions])
+
   // Refs so callbacks can read latest state without stale closures
   const transactionsRef = useRef(transactions)
   useEffect(() => { transactionsRef.current = transactions }, [transactions])
@@ -645,33 +667,36 @@ export function AppProvider({ children }) {
 
   // ── Transactions ─────────────────────────────────────────────────────────────
 
-  const addTransaction = useCallback(async (transaction) => {
+  // Every mutation below returns something truthy once saved, and null or false when
+  // it failed. The message is already shown by then, unless `quiet` was passed.
+
+  const addTransaction = useCallback(async (transaction, { quiet = false } = {}) => {
     if (blocked()) return null
+    const fail = async (error, partial) => {
+      await failSave('save-transaction', "Couldn't save the transaction", error,
+        { quiet, partial, reload: reloadTransactions })
+      return null
+    }
     // An empty splits array is NOT a split. Writing `is_split: true` and then
     // skipping the (zero-row) splits insert is what produces a flagged split with
     // nothing to render.
     const isSplit = isSplitPayload(transaction.categoryId, transaction.splits)
 
-    const { data: txRow, error: txErr } = await supabase
-      .from('transactions')
-      .insert({
-        user_id: user.id,
-        date: transaction.date,
-        amount: transaction.amount,
-        type: transaction.type,
-        merchant: transaction.merchant || null,
-        notes: transaction.notes || null,
-        is_split: isSplit,
-        category_id: isSplit ? null : transaction.categoryId,
-        subcategory_id: isSplit ? null : (transaction.subcategoryId || null),
-        recurring_rule_id: transaction.recurringRuleId ?? null,
-        is_pending: transaction.isPending ?? false,
-        scheduled_date: transaction.scheduledDate ?? null,
-      })
-      .select()
-      .single()
-
-    if (txErr) { console.error('Failed to add transaction:', txErr); return null }
+    const { data: txRow, error: txErr } = await insertRow('transactions', {
+      user_id: user.id,
+      date: transaction.date,
+      amount: transaction.amount,
+      type: transaction.type,
+      merchant: transaction.merchant || null,
+      notes: transaction.notes || null,
+      is_split: isSplit,
+      category_id: isSplit ? null : transaction.categoryId,
+      subcategory_id: isSplit ? null : (transaction.subcategoryId || null),
+      recurring_rule_id: transaction.recurringRuleId ?? null,
+      is_pending: transaction.isPending ?? false,
+      scheduled_date: transaction.scheduledDate ?? null,
+    })
+    if (txErr) return fail(txErr)
 
     let splitRows = []
     if (isSplit) {
@@ -689,25 +714,33 @@ export function AppProvider({ children }) {
       // splits are two round trips. If the second one fails we must undo the first:
       // leaving the parent behind is exactly the is_split-with-no-splits state.
       if (splitErr || !inserted?.length) {
-        console.error('Failed to add splits — rolling back the transaction:', splitErr)
-        await supabase.from('transactions').delete().eq('id', txRow.id).eq('user_id', user.id)
-        return null
+        const { error: undoErr } = await supabase
+          .from('transactions').delete().eq('id', txRow.id).eq('user_id', user.id)
+        if (undoErr) console.error('Failed to remove the transaction without its splits:', undoErr)
+        return fail(splitErr ?? NO_ROW_ERROR, !!undoErr)
       }
       splitRows = inserted
     }
 
     const newTransaction = dbToTransaction({ ...txRow, transaction_splits: splitRows })
-    setTransactions(prev => [newTransaction, ...prev])
+    // A realtime event may have added the row already
+    setTransactions(prev => prev.some(t => t.id === newTransaction.id)
+      ? prev.map(t => t.id === newTransaction.id ? newTransaction : t)
+      : [newTransaction, ...prev])
     return newTransaction
-  }, [user])
+  }, [user, failSave, reloadTransactions])
 
-  // Returns true once saved. `row` is only needed for a transaction created moments
-  // ago, which transactionsRef may not hold yet.
-  const updateTransaction = useCallback(async (id, updates, row) => {
-    if (blocked()) return
+  // `row` is only needed for a transaction created moments ago, which transactionsRef
+  // may not hold yet.
+  const updateTransaction = useCallback(async (id, updates, row, { quiet = false } = {}) => {
+    if (blocked()) return false
+    const fail = (error, partial) =>
+      failSave('save-transaction', "Couldn't save the transaction", error,
+        { quiet, partial, reload: reloadTransactions })
+
     // Use ref so we always read the latest transactions without stale closure
     const existing = row ?? transactionsRef.current.find(t => t.id === id)
-    if (!existing) return
+    if (!existing) return fail(NO_ROW_ERROR)
 
     const isSplit = isSplitPayload(updates.categoryId, updates.splits)
 
@@ -735,13 +768,11 @@ export function AppProvider({ children }) {
     // Ordering matters: the parent row and its splits are separate round trips with
     // no shared transaction, so each step is sequenced to never leave the row
     // flagged as a split with nothing under it, whichever step fails.
-    const updateParent = () => supabase
+    const updateParent = () => updateRows(supabase
       .from('transactions')
       .update(updateFields)
       .eq('id', id)
-      .eq('user_id', user.id) // defense-in-depth: RLS enforces this server-side too
-
-    const hadSplits = Array.isArray(existing.splits) && existing.splits.length > 0
+      .eq('user_id', user.id)) // defense-in-depth: RLS enforces this server-side too
 
     let newSplitRows = []
     if (isSplit) {
@@ -749,8 +780,10 @@ export function AppProvider({ children }) {
       // update the parent — in that order the row always has at least one split
       // attached, and the parent UPDATE (which is what the realtime subscription
       // re-fetches on) only fires once the split set is already correct.
-      const { data: oldRows } = await supabase
+      const { data: oldRows, error: readErr } = await supabase
         .from('transaction_splits').select('id').eq('transaction_id', id)
+      // Without the old ids they could not be removed, and the splits would be doubled
+      if (readErr) return fail(readErr)
 
       const { data: inserted, error: splitErr } = await supabase
         .from('transaction_splits')
@@ -762,8 +795,7 @@ export function AppProvider({ children }) {
         })))
         .select()
       if (splitErr || !inserted?.length) {
-        console.error('Failed to write splits — transaction left unchanged:', splitErr)
-        return
+        return fail(splitErr ?? NO_ROW_ERROR)
       }
       newSplitRows = inserted
 
@@ -773,26 +805,27 @@ export function AppProvider({ children }) {
           .from('transaction_splits').delete().in('id', oldIds)
         if (pruneErr) {
           // Undo our insert rather than leave the transaction double-counted
-          console.error('Failed to clear previous splits — reverting:', pruneErr)
-          await supabase.from('transaction_splits').delete().in('id', inserted.map(r => r.id))
-          return
+          const { error: undoErr } = await supabase
+            .from('transaction_splits').delete().in('id', inserted.map(r => r.id))
+          if (undoErr) console.error('Failed to remove the new splits again:', undoErr)
+          return fail(pruneErr, !!undoErr)
         }
       }
 
       const { error: txErr } = await updateParent()
-      if (txErr) { console.error('Failed to update transaction:', txErr); return }
+      if (txErr) return fail(txErr, true)
     } else {
-      // Becoming flat: clear the flag FIRST, then drop the rows. If the delete
-      // fails the leftovers are orphans that nothing reads, which is harmless —
-      // the reverse order would leave a flagged split with no rows.
+      // Becoming flat: clear the flag FIRST, then drop the rows. The reverse order
+      // would leave a flagged split with no rows.
       const { error: txErr } = await updateParent()
-      if (txErr) { console.error('Failed to update transaction:', txErr); return }
+      if (txErr) return fail(txErr)
 
-      // `categoryId === null` also covers a row the mapper repaired from a bad flag,
-      // whose stale split rows still need clearing.
-      if (hadSplits || existing.categoryId === null) {
-        await supabase.from('transaction_splits').delete().eq('transaction_id', id)
-      }
+      // Leftover split rows are not shown anywhere, but they make a backup of the
+      // account impossible to restore. This always runs, so saving again clears rows
+      // that an earlier failure left behind.
+      const { error: splitErr } = await supabase
+        .from('transaction_splits').delete().eq('transaction_id', id)
+      if (splitErr) return fail(splitErr, true)
     }
 
     const updatedTransaction = dbToTransaction({
@@ -814,41 +847,56 @@ export function AppProvider({ children }) {
 
     setTransactions(prev => prev.map(t => t.id === id ? updatedTransaction : t))
     return true
-  }, [user])
+  }, [user, failSave, reloadTransactions])
 
+  // For deletes, no matching row counts as saved: the item is already gone
   const deleteTransaction = useCallback(async (id) => {
-    if (blocked()) return
+    if (blocked()) return false
     // transaction_splits cascade-delete from the DB schema
     const { error } = await supabase.from('transactions').delete()
       .eq('id', id).eq('user_id', user.id) // defense-in-depth: RLS enforces this server-side too
-    if (error) { console.error('Failed to delete transaction:', error); return }
+    if (error) {
+      return failSave('delete-transaction', "Couldn't delete the transaction", error, { reload: reloadTransactions })
+    }
     setTransactions(prev => prev.filter(t => t.id !== id))
-  }, [user])
+    return true
+  }, [user, failSave, reloadTransactions])
 
   const confirmTransaction = useCallback(async (id) => {
-    if (blocked()) return
-    const { error } = await supabase
+    if (blocked()) return false
+    const { error } = await updateRows(supabase
       .from('transactions')
       .update({ is_pending: false })
       .eq('id', id)
-      .eq('user_id', user.id)
-    if (error) { console.error('Failed to confirm transaction:', error); return }
+      .eq('user_id', user.id))
+    if (error) {
+      return failSave('confirm-transaction', "Couldn't confirm the transaction", error, { reload: reloadTransactions })
+    }
     setTransactions(prev => prev.map(t => t.id === id ? { ...t, isPending: false } : t))
-  }, [user])
+    return true
+  }, [user, failSave, reloadTransactions])
 
   // Bulk confirm (isPending=false) or revert to pending (isPending=true) in one write
   const setTransactionsPending = useCallback(async (ids, isPending) => {
-    if (blocked()) return
-    if (ids.length === 0) return
-    const { error } = await supabase
+    if (blocked()) return false
+    if (ids.length === 0) return true
+    const { error, ids: savedIds } = await updateRows(supabase
       .from('transactions')
       .update({ is_pending: isPending })
       .in('id', ids)
-      .eq('user_id', user.id)
-    if (error) { console.error('Failed to update pending status:', error); return }
-    const idSet = new Set(ids)
+      .eq('user_id', user.id))
+    if (error) {
+      const problem = isPending
+        ? "Couldn't move the transactions back to pending"
+        : "Couldn't confirm the transactions"
+      return failSave('confirm-transaction', problem, error, { reload: reloadTransactions })
+    }
+    const idSet = new Set(savedIds)
     setTransactions(prev => prev.map(t => idSet.has(t.id) ? { ...t, isPending } : t))
-  }, [user])
+    // Some were deleted elsewhere, so drop them from the screen too
+    if (savedIds.length < ids.length) await reloadTransactions()
+    return true
+  }, [user, failSave, reloadTransactions])
 
   // ── Recurring Rules ───────────────────────────────────────────────────────────
 
