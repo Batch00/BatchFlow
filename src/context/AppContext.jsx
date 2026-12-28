@@ -4,7 +4,7 @@ import { useAuth } from './AuthContext'
 import { defaultCategories } from '../data/defaultCategories'
 import { getMonthKey } from '../utils/formatters'
 import { loadData, saveData } from '../utils/storage'
-import { getOccurrencesInMonth, getRuleFieldsForRow } from '../utils/recurringUtils'
+import { getMissingOccurrences, getRuleFieldsForRow } from '../utils/recurringUtils'
 import { fetchAll } from '../utils/fetchAll'
 import { TABLES, COLUMNS, buildBackupV2, validateBackup, convertV1ToV2, remapIds } from '../utils/backup'
 
@@ -289,9 +289,11 @@ export function AppProvider({ children }) {
   // Generates pending transaction instances for a month from active recurring rules.
   // txnsOverride / rulesOverride are used when calling right after loadAll() or a rule
   // edit, before refs are updated with the freshly fetched data.
+  // onlyRuleId limits the inserts to one rule; the others are still matched first, so
+  // an unlinked payment that already stands in for one of them is not used twice.
   // Returns { rows, error }: the instances it created, and any insert error.
 
-  const generateRecurringInstances = useCallback(async (monthKey, txnsOverride, rulesOverride) => {
+  const generateRecurringInstances = useCallback(async (monthKey, txnsOverride, rulesOverride, onlyRuleId) => {
     // Read-only accounts never write instances — their pending rows are pre-seeded server-side
     if (!user || blocked()) return { rows: [], error: null }
     const rules = rulesOverride ?? recurringRulesRef.current
@@ -300,27 +302,17 @@ export function AppProvider({ children }) {
     const activeRules = rules.filter(r => !r.isPaused)
     if (activeRules.length === 0) return { rows: [], error: null }
 
-    const toInsert = []
-    for (const rule of activeRules) {
-      const dates = getOccurrencesInMonth(rule, monthKey)
-      for (const date of dates) {
-        // Skip if an instance already exists for this rule + scheduled date
-        const exists = currentTxns.some(
-          t => t.recurringRuleId === rule.id && t.scheduledDate === date
-        )
-        if (!exists) {
-          toInsert.push({
-            user_id: user.id,
-            date,
-            scheduled_date: date,
-            ...getRuleFieldsForRow(rule, true),
-            is_split: false,
-            recurring_rule_id: rule.id,
-            is_pending: true,
-          })
-        }
-      }
-    }
+    const toInsert = getMissingOccurrences(activeRules, currentTxns, monthKey)
+      .filter(({ rule }) => !onlyRuleId || rule.id === onlyRuleId)
+      .map(({ rule, date }) => ({
+        user_id: user.id,
+        date,
+        scheduled_date: date,
+        ...getRuleFieldsForRow(rule, true),
+        is_split: false,
+        recurring_rule_id: rule.id,
+        is_pending: true,
+      }))
 
     if (toInsert.length === 0) return { rows: [], error: null }
 
@@ -579,6 +571,9 @@ export function AppProvider({ children }) {
     if ('isPending' in updates) {
       updateFields.is_pending = updates.isPending
     }
+    if ('scheduledDate' in updates) {
+      updateFields.scheduled_date = updates.scheduledDate ?? null
+    }
 
     // Ordering matters: the parent row and its splits are separate round trips with
     // no shared transaction, so each step is sequenced to never leave the row
@@ -657,7 +652,7 @@ export function AppProvider({ children }) {
       transaction_splits: newSplitRows,
       recurring_rule_id: 'recurringRuleId' in updates ? (updates.recurringRuleId ?? null) : (existing.recurringRuleId ?? null),
       is_pending: 'isPending' in updates ? updates.isPending : (existing.isPending ?? false),
-      scheduled_date: existing.scheduledDate ?? null,
+      scheduled_date: 'scheduledDate' in updates ? (updates.scheduledDate ?? null) : (existing.scheduledDate ?? null),
     })
 
     setTransactions(prev => prev.map(t => t.id === id ? updatedTransaction : t))
@@ -780,8 +775,9 @@ export function AppProvider({ children }) {
     // dates. Other months regenerate when they are next opened.
     const fresh = await refreshTransactions()
     if (!fresh) return fail('reloading transactions', 'see the query error above')
+    const otherRules = recurringRulesRef.current.filter(r => r.id !== id)
     const { rows: pendingRows, error: insertErr } =
-      await generateRecurringInstances(currentMonthRef.current, fresh, [rule])
+      await generateRecurringInstances(currentMonthRef.current, fresh, [...otherRules, rule], id)
     if (insertErr) return fail('regenerating pending instances', insertErr)
 
     const confirmedFields = getRuleFieldsForRow(rule, false)
@@ -812,6 +808,7 @@ export function AppProvider({ children }) {
     setRecurringRules(prev => prev.map(r => r.id === id ? { ...r, isPaused } : r))
   }, [user])
 
+  // Returns true once the rule is deleted.
   const deleteRecurringRule = useCallback(async (id) => {
     if (blocked()) return
     // Delete pending instances for this rule (confirmed instances stay, auto-detach via ON DELETE SET NULL)
@@ -833,6 +830,7 @@ export function AppProvider({ children }) {
         .map(t => t.recurringRuleId === id ? { ...t, recurringRuleId: null } : t)
     )
     setRecurringRules(prev => prev.filter(r => r.id !== id))
+    return true
   }, [user])
 
   // ── Paycheck Plans ────────────────────────────────────────────────────────────

@@ -3,7 +3,7 @@ import { flushSync } from 'react-dom'
 import { X, ChevronDown, Check, Search, RefreshCw } from 'lucide-react'
 import { useApp } from '../../context/AppContext'
 import { formatDate, getTodayString } from '../../utils/formatters'
-import { FREQUENCY_LABELS, mergeRuleEdit } from '../../utils/recurringUtils'
+import { FREQUENCY_LABELS, getScheduledDateForRule, mergeRuleEdit } from '../../utils/recurringUtils'
 import {
   getSubcategoryPlanned,
   getSubcategorySpent,
@@ -38,6 +38,7 @@ export default function TransactionModal({ isOpen, onClose, editingTransaction =
     updateTransaction,
     addRecurringRule,
     updateRecurringRule,
+    deleteRecurringRule,
     currentMonthTransactions,
     currentMonthBudget,
     currentMonth,
@@ -380,6 +381,8 @@ export default function TransactionModal({ isOpen, onClose, editingTransaction =
 
     // Set when a rule update replaced the pending row being edited with a new one
     let recreatedRow
+    // Set when this save created a rule, so it can be removed if the transaction fails
+    let createdRule
 
     // Handle recurring rule create / update / detach
     if (isRecurring && canBeRecurring) {
@@ -426,9 +429,13 @@ export default function TransactionModal({ isOpen, onClose, editingTransaction =
         payload.recurringRuleId = existingRuleId
       } else {
         // Create a new rule and link this transaction to it
-        const newRule = await addRecurringRule(ruleData)
-        payload.recurringRuleId = newRule?.id ?? null
-        payload.scheduledDate = form.date
+        createdRule = await addRecurringRule(ruleData)
+        if (!createdRule) {
+          failSave('The recurring rule could not be saved, so nothing was changed. Please try again.')
+          return
+        }
+        payload.recurringRuleId = createdRule.id
+        payload.scheduledDate = getScheduledDateForRule(createdRule, form.date)
         payload.isPending = false
       }
     } else if (!isRecurring && editingTransaction?.recurringRuleId) {
@@ -436,14 +443,19 @@ export default function TransactionModal({ isOpen, onClose, editingTransaction =
       payload.recurringRuleId = null
     }
 
-    if (editingTransaction) {
-      const saved = await updateTransaction(recreatedRow?.id ?? editingTransaction.id, payload, recreatedRow)
-      if (!saved && editingTransaction.recurringRuleId) {
-        failSave('Your changes to this transaction could not be saved. Please try again.')
-        return
-      }
-    } else {
-      await addTransaction(payload)
+    const saved = editingTransaction
+      ? await updateTransaction(recreatedRow?.id ?? editingTransaction.id, payload, recreatedRow)
+      : await addTransaction(payload)
+    if (!saved && createdRule) {
+      const removed = await deleteRecurringRule(createdRule.id)
+      failSave(removed
+        ? 'This transaction could not be saved, so the new recurring rule was removed. Please try again.'
+        : `This transaction could not be saved, but the recurring rule "${createdRule.label}" was saved and could not be removed. Delete it on the Recurring page before you try again.`)
+      return
+    }
+    if (!saved && editingTransaction?.recurringRuleId) {
+      failSave('Your changes to this transaction could not be saved. Please try again.')
+      return
     }
     setSaving(false)
     onClose()

@@ -84,6 +84,48 @@ export function getOccurrencesInMonth(rule, monthKey) {
 }
 
 /**
+ * Returns the scheduled date for a transaction that is being linked to a rule: the
+ * rule occurrence nearest to the transaction date in the same month, or the
+ * transaction date if the rule has none that month. A tie goes to the earlier one.
+ */
+export function getScheduledDateForRule(rule, date) {
+  const distance = (d) => Math.abs(Number(d.slice(8)) - Number(date.slice(8)))
+  return getOccurrencesInMonth(rule, date.slice(0, 7)).reduce(
+    (best, d) => (best === null || distance(d) < distance(best) ? d : best),
+    null
+  ) ?? date
+}
+
+// Turning recurring off unlinks a payment from its rule but keeps its scheduled date.
+// It still counts as the payment for that date while its details match the rule.
+function isUnlinkedPaymentFor(t, rule, date) {
+  const same = (a, b) => (a || null) === (b || null)
+  return !t.recurringRuleId && !t.splits && t.scheduledDate === date && t.type === rule.type &&
+    same(t.merchant, rule.merchant) &&
+    same(t.categoryId, rule.categoryId) &&
+    same(t.subcategoryId, rule.subcategoryId)
+}
+
+/**
+ * Lists the { rule, date } occurrences in a month that have no transaction yet.
+ * One unlinked payment can stand in for only one rule on its date, and rules earlier
+ * in the list are matched first.
+ */
+export function getMissingOccurrences(rules, transactions, monthKey) {
+  const usedIds = new Set()
+  const missing = []
+  for (const rule of rules) {
+    for (const date of getOccurrencesInMonth(rule, monthKey)) {
+      if (transactions.some(t => t.recurringRuleId === rule.id && t.scheduledDate === date)) continue
+      const standIn = transactions.find(t => !usedIds.has(t.id) && isUnlinkedPaymentFor(t, rule, date))
+      if (standIn) usedIds.add(standIn.id)
+      else missing.push({ rule, date })
+    }
+  }
+  return missing
+}
+
+/**
  * Returns the next occurrence date string (YYYY-MM-DD) on or after today,
  * or null if the rule has ended or will never fire again.
  * Searches up to 24 months ahead.
