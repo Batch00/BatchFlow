@@ -24,7 +24,8 @@ npm run preview
 src/
 ├── context/
 │   ├── AppContext.jsx       # All app state + Supabase CRUD; useApp() hook
-│   └── AuthContext.jsx      # Supabase auth; useAuth() hook; invite detection
+│   ├── AuthContext.jsx      # Supabase auth; useAuth() hook; invite detection
+│   └── ToastContext.jsx     # The app-wide failed-save message; useErrorToast() hook
 ├── lib/
 │   └── supabase.js          # Supabase client (VITE_SUPABASE_URL + VITE_SUPABASE_ANON_KEY)
 ├── data/
@@ -66,6 +67,8 @@ supabase/
 ## Architecture
 
 **`AppContext.jsx`** - single source of truth: `categories`, `transactions`, `budgets`, `currentMonth`. All CRUD talks directly to Supabase. `currentMonth` is persisted to localStorage; all other state comes from Supabase.
+
+**Failed saves** - every mutation checks the error of every database call and returns something truthy only when it worked. A failure goes through `failSave(action, problem, error, options)` in `AppContext`: the raw error goes to the console, the user sees one plain message (`ToastContext.jsx`, one line per `action`), and what the save touched is reloaded so the screen matches the database. Never show a raw database error. Pass `quiet: true` when the caller shows its own message, as `TransactionModal` does for recurring transactions, so one failure never shows two. Forms stay open with their input unless the save returned something truthy. An update that matches no row is a failure (`updateRows`); a delete that matches no row is a success. Inserts use `insertRow`, which finds a row that was saved even though the reply was lost. Background work (generating pending payments, saving the theme) only logs its failures. Reloads after a failed save use `freshRead` (`utils/freshRead.js`), which skips the service worker's offline copy; normal reads must not.
 
 **`AuthContext.jsx`** - wraps Supabase auth; exposes `user`, `loading`, `needsPasswordSetup`, `clearNeedsPasswordSetup`, `signIn`, `signOut`, `updateEmail`, `updatePassword`. No `signUp` - account creation is invite-only. On mount, reads the URL hash before calling `getSession()`; if `type=invite` is present and a session exists, sets `needsPasswordSetup: true` and strips the hash from the URL.
 

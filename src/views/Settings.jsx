@@ -6,6 +6,7 @@ import {
 } from 'lucide-react'
 import { useApp } from '../context/AppContext'
 import { useAuth } from '../context/AuthContext'
+import { useErrorToast } from '../context/ToastContext'
 import { supabase } from '../lib/supabase'
 import { loadData, saveData } from '../utils/storage'
 import { formatMonthLabel, getTodayString } from '../utils/formatters'
@@ -78,6 +79,7 @@ export default function Settings() {
     theme, setTheme,
   } = useApp()
   const { user, updateEmail, updatePassword, isDemoMode } = useAuth()
+  const { showError } = useErrorToast()
 
   // ── Install App ─────────────────────────────────────────────────────────────
 
@@ -280,7 +282,8 @@ export default function Settings() {
       })
       .catch(err => {
         setImporting(false)
-        setRestoreResult({ error: err?.message || 'The restore failed.', changed: 'unknown' })
+        console.error('Restore failed:', err)
+        setRestoreResult({ error: 'The restore did not finish.', changed: 'unknown' })
       })
   }
 
@@ -391,10 +394,13 @@ export default function Settings() {
     const { data, error } = await supabase.functions.invoke('admin-revoke', {
       body: { userId },
     })
-    if (!error && !data?.error) {
-      setInvitedUsers(prev => prev.filter(u => u.id !== userId))
-    }
     setRevokingId(null)
+    if (error || data?.error) {
+      console.error('admin-revoke failed:', error ?? data.error)
+      showError('revoke-user', "Couldn't remove the user. Please try again.")
+      return
+    }
+    setInvitedUsers(prev => prev.filter(u => u.id !== userId))
     setRevokeConfirmId(null)
   }
 

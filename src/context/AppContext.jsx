@@ -1,11 +1,13 @@
 import { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { supabase } from '../lib/supabase'
 import { useAuth } from './AuthContext'
+import { useErrorToast } from './ToastContext'
 import { defaultCategories } from '../data/defaultCategories'
 import { getMonthKey } from '../utils/formatters'
-import { loadData, saveData } from '../utils/storage'
+import { loadData, saveData, removeData } from '../utils/storage'
 import { getMissingOccurrences, getRuleFieldsForRow } from '../utils/recurringUtils'
 import { fetchAll } from '../utils/fetchAll'
+import { saveErrorText } from '../utils/saveErrors'
 import { TABLES, COLUMNS, buildBackupV2, validateBackup, convertV1ToV2, remapIds } from '../utils/backup'
 
 const AppContext = createContext(null)
@@ -152,6 +154,17 @@ export function AppProvider({ children }) {
   useEffect(() => { readOnlyRef.current = readOnly }, [readOnly])
   const blocked = () => readOnlyRef.current
 
+  // ── Failed saves ─────────────────────────────────────────────────────────────
+  // Every mutation ends a failure here: the raw error goes to the console, the user
+  // sees one plain message, and the caller gets false. `action` keeps repeats of the
+  // same failure to one message. `quiet` is for callers that show their own message.
+  const { showError } = useErrorToast()
+  const failSave = useCallback((action, problem, error, { quiet = false } = {}) => {
+    console.error(`${problem}:`, error)
+    if (!quiet) showError(action, saveErrorText(problem, error))
+    return false
+  }, [showError])
+
   // currentMonth is UI state only — persisted in localStorage, not Supabase
   const [currentMonth, setCurrentMonthState] = useState(
     () => loadData('currentMonth', getMonthKey())
@@ -171,13 +184,21 @@ export function AppProvider({ children }) {
 
   // Theme is a view preference, so read-only accounts may still change it — but the
   // change stays local rather than being persisted to the shared demo user record.
-  const setTheme = useCallback((newTheme) => {
+  // A failed save is console only: the choice still applies on this device, and
+  // `themeUnsaved` makes the next load try again instead of letting the older theme
+  // stored in the account replace it.
+  const themeSaveId = useRef(0)
+  const setTheme = useCallback(async (newTheme) => {
     setThemeState(newTheme)
     saveData('theme', newTheme)
-    if (!readOnlyRef.current) {
-      supabase.auth.updateUser({ data: { theme: newTheme } }).catch(() => {})
-    }
-  }, [])
+    if (readOnlyRef.current || !user) return
+    const saveId = ++themeSaveId.current
+    saveData('themeUnsaved', user.id)
+    const { error } = await supabase.auth.updateUser({ data: { theme: newTheme } })
+      .catch(err => ({ error: err }))
+    if (error) console.error('Failed to save the theme to the account:', error)
+    else if (saveId === themeSaveId.current) removeData('themeUnsaved')
+  }, [user])
 
   // Apply/remove .dark class on <html> and update PWA theme-color meta tags
   useEffect(() => {
@@ -197,10 +218,15 @@ export function AppProvider({ children }) {
   // Sync theme from Supabase user metadata on login
   useEffect(() => {
     if (!user) return
+    const local = loadData('theme', 'dark')
+    if (loadData('themeUnsaved') === user.id) {
+      setTheme(local)
+      return
+    }
     const remoteTheme = user.user_metadata?.theme
-    if (remoteTheme && remoteTheme !== 'system') {
-      const local = loadData('theme', 'dark')
-      if (remoteTheme !== local) setTheme(remoteTheme)
+    if (remoteTheme && remoteTheme !== 'system' && remoteTheme !== local) {
+      setThemeState(remoteTheme)
+      saveData('theme', remoteTheme)
     }
   }, [user?.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -1193,7 +1219,9 @@ export function AppProvider({ children }) {
       console.error('restore_backup failed:', error)
       // A database or API error carries a code and means the transaction rolled
       // back. No code means the request failed in transit and the reply is lost.
-      return { error: error.message || 'The restore failed.', changed: error.code ? false : 'unknown' }
+      return error.code
+        ? { error: 'The database could not restore this backup.', changed: false }
+        : { error: 'The restore did not finish.', changed: 'unknown' }
     }
 
     const mismatches = TABLES.filter(t => (got?.[t] ?? null) !== sent.counts[t])
