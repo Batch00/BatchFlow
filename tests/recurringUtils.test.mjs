@@ -2,7 +2,9 @@
 // Lives outside src/ so it is never part of the Vite bundle.
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { getRuleFieldsForRow, mergeRuleEdit } from '../src/utils/recurringUtils.js'
+import {
+  getMissingOccurrences, getRuleFieldsForRow, getScheduledDateForRule, mergeRuleEdit,
+} from '../src/utils/recurringUtils.js'
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
 
@@ -91,4 +93,69 @@ test('changing only the subcategory moves type, category and subcategory togethe
   assert.equal(updates.type, 'expense')
   assert.equal(updates.categoryId, 'cat-home')
   assert.equal(updates.subcategoryId, 'sub-insurance')
+})
+
+// ── getScheduledDateForRule ─────────────────────────────────────────────────
+
+test('a payment takes the rule occurrence nearest to it in the same month', () => {
+  assert.equal(getScheduledDateForRule(rule(), '2026-12-03'), '2026-12-01')
+  assert.equal(getScheduledDateForRule(rule({ startDate: '2026-12-08' }), '2026-12-03'), '2026-12-08')
+  const weekly = rule({ frequency: 'weekly', startDate: '2026-12-02' })
+  assert.equal(getScheduledDateForRule(weekly, '2026-12-12'), '2026-12-09')
+  assert.equal(getScheduledDateForRule(weekly, '2026-12-13'), '2026-12-16')
+})
+
+test('a tie takes the earlier occurrence, also across a clock change', () => {
+  const biweekly = (startDate) => rule({ frequency: 'biweekly', startDate })
+  assert.equal(getScheduledDateForRule(biweekly('2026-12-01'), '2026-12-08'), '2026-12-01')
+  assert.equal(getScheduledDateForRule(biweekly('2026-03-01'), '2026-03-08'), '2026-03-01')
+  assert.equal(getScheduledDateForRule(biweekly('2026-10-25'), '2026-11-15'), '2026-11-08')
+})
+
+test('a payment keeps its own date when the rule has no occurrence that month', () => {
+  assert.equal(getScheduledDateForRule(rule({ startDate: '2027-01-01' }), '2026-12-28'), '2026-12-28')
+  assert.equal(getScheduledDateForRule(rule({ frequency: 'yearly', startDate: '2026-03-01' }), '2026-12-03'), '2026-12-03')
+  assert.equal(getScheduledDateForRule(rule({ startDate: '2026-01-10', endDate: '2026-12-05' }), '2026-12-03'), '2026-12-03')
+})
+
+test('a rule on the 31st uses the last day of a shorter month', () => {
+  assert.equal(getScheduledDateForRule(rule({ startDate: '2026-01-31' }), '2026-02-26'), '2026-02-28')
+})
+
+// ── getMissingOccurrences ───────────────────────────────────────────────────
+
+const missing = (rules, txns, month = '2026-12') =>
+  getMissingOccurrences(rules, txns, month).map(m => `${m.rule.id} ${m.date}`)
+const linked = (over = {}) => txn({ scheduledDate: '2026-12-01', ...over })
+const unlinked = (over = {}) => linked({ recurringRuleId: null, ...over })
+
+test('a linked transaction fills its scheduled date, whatever its own date is', () => {
+  assert.deepEqual(missing([rule()], [linked({ date: '2026-12-03' })]), [])
+  assert.deepEqual(missing([rule()], [linked({ scheduledDate: null })]), ['rule-rent 2026-12-01'])
+  assert.deepEqual(missing([rule()], [linked()], '2027-01'), ['rule-rent 2027-01-01'])
+})
+
+test('an unlinked payment with the same details and scheduled date fills the date', () => {
+  assert.deepEqual(missing([rule()], [unlinked()]), [])
+})
+
+test('an unlinked payment that differs, or has no scheduled date, does not fill it', () => {
+  for (const over of [
+    { scheduledDate: null }, { scheduledDate: '2026-12-02' }, { type: 'income' }, { merchant: 'Other' },
+    { categoryId: 'cat-food' }, { subcategoryId: null }, { splits: [{ categoryId: 'cat-home', amount: 1 }] },
+  ]) assert.deepEqual(missing([rule()], [unlinked(over)]), ['rule-rent 2026-12-01'], JSON.stringify(over))
+})
+
+test('empty, null and missing details count as the same', () => {
+  for (const a of ['', null, undefined]) for (const b of ['', null, undefined]) {
+    const r = rule({ merchant: a, categoryId: a, subcategoryId: a })
+    assert.deepEqual(missing([r], [unlinked({ merchant: b, categoryId: b, subcategoryId: b })]), [])
+  }
+})
+
+test('one unlinked payment stands in for only one rule', () => {
+  const twins = [rule({ id: 'a' }), rule({ id: 'b' })]
+  assert.deepEqual(missing(twins, [unlinked()]), ['b 2026-12-01'])
+  assert.deepEqual(missing(twins, [unlinked(), unlinked({ id: 'txn-2' })]), [])
+  assert.deepEqual(missing(twins, [linked({ id: 'txn-2', recurringRuleId: 'a' }), unlinked()]), [])
 })
