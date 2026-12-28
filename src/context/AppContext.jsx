@@ -10,6 +10,7 @@ import { fetchAll } from '../utils/fetchAll'
 import { FRESH_READ_HEADER } from '../utils/freshRead'
 import { isNoReply, saveErrorText, NO_ROW_ERROR } from '../utils/saveErrors'
 import { createSaveQueue } from '../utils/saveQueue'
+import { reorder } from '../utils/reorder'
 import {
   editKey, makeEdit, applyEdits, withAmount, isSameAmount, getUnfinishedEdits,
 } from '../utils/budgetEdits'
@@ -207,6 +208,14 @@ async function readBudgetAmount(userId, edit) {
   return data.length > 0 ? parseFloat(data[0].planned_amount) : null
 }
 
+// Applies one saved or unsaved order: of the subcategories in `categoryId`, or of the
+// categories themselves when that is null
+function applyOrder(categories, { categoryId, ids }) {
+  if (!categoryId) return reorder(categories, ids)
+  return categories.map(c =>
+    c.id === categoryId ? { ...c, subcategories: reorder(c.subcategories, ids) } : c)
+}
+
 // ── Provider ──────────────────────────────────────────────────────────────────
 
 export function AppProvider({ children }) {
@@ -227,11 +236,11 @@ export function AppProvider({ children }) {
   // sees one plain message, and the caller gets false. `action` keeps repeats of the
   // same failure to one message. `quiet` is for callers that show their own message.
   // `reload` re-reads what the save touched, so the screen shows what is really saved.
-  // `partial` means some steps were saved, so the user must know if that reload fails.
+  // `text` replaces the standard message. `partial` means some steps were saved, so the user must know if that reload fails.
   const { showError } = useErrorToast()
-  const failSave = useCallback(async (action, problem, error, { quiet = false, reload, partial = false } = {}) => {
+  const failSave = useCallback(async (action, problem, error, { quiet = false, reload, partial = false, text } = {}) => {
     console.error(`${problem}:`, error)
-    if (!quiet) showError(action, saveErrorText(problem, error))
+    if (!quiet) showError(action, text ?? saveErrorText(problem, error))
     if (reload && !(await reload()) && partial && !quiet) {
       showError(action, `${problem} completely. Reload the page when you're back online to see what was saved.`)
     }
@@ -362,6 +371,23 @@ export function AppProvider({ children }) {
     showBudgets(user.id)
     return true
   }, [user, showBudgets])
+
+  const orderEditsRef = useRef(new Map()) // category and subcategory moves not saved yet
+  const orderQueueRef = useRef(null)
+  orderQueueRef.current ??= createSaveQueue()
+
+  const reloadCategories = useCallback(async () => {
+    const [cats, subs] = await Promise.all(['categories', 'subcategories'].map(table =>
+      fetchAll(() => freshRead(supabase
+        .from(table).select('*').eq('user_id', user.id).order('sort_order').order('id')))))
+    if (cats.error || subs.error) {
+      console.error('Failed to reload categories:', cats.error ?? subs.error)
+      return false
+    }
+    const loaded = cats.data.map(row => dbToCategory(row, subs.data))
+    setCategories([...orderEditsRef.current.values()].reduce(applyOrder, loaded))
+    return true
+  }, [user])
 
   const reloadRecurringRules = useCallback(async () => {
     const { data, error } = await fetchAll(() => freshRead(supabase
@@ -540,6 +566,7 @@ export function AppProvider({ children }) {
       setTransactions([])
       savedBudgetsRef.current = {}
       budgetEditsRef.current.clear()
+      orderEditsRef.current.clear()
       setBudgets({})
       setRecurringRules([])
       setPaycheckPlans([])
@@ -549,7 +576,12 @@ export function AppProvider({ children }) {
 
     setLoading(true)
 
+    // Runs once, for a new account. If it fails nothing is left behind, so the next load
+    // still finds an empty account and tries again.
     async function seedDefaults() {
+      const fail = (error) => failSave('seed-categories', "Couldn't set up your starter categories", error, {
+        text: "Couldn't set up your starter categories. Reload the page to try again.",
+      })
       // Fresh count check right before inserting. This guards against the race
       // where loadAll() fires twice concurrently (e.g. during the invite redirect
       // when both getSession() and onAuthStateChange resolve for the same new user)
@@ -558,7 +590,8 @@ export function AppProvider({ children }) {
         .from('categories')
         .select('*', { count: 'exact', head: true })
         .eq('user_id', user.id)
-      if (countErr || count > 0) return []
+      if (countErr) { fail(countErr); return [] }
+      if (count > 0) return []
 
       // IMPORTANT: do NOT pass `id` here. defaultCategories uses plain string IDs
       // like 'income' and 'housing' which are not valid UUIDs. The DB schema uses
@@ -574,10 +607,7 @@ export function AppProvider({ children }) {
       }))
       const { data: insertedCats, error: catErr } = await supabase
         .from('categories').insert(catInserts).select()
-      if (catErr) {
-        console.error('seedDefaults — categories insert failed:', catErr)
-        return []
-      }
+      if (catErr) { fail(catErr); return [] }
 
       // Map original string key → DB-generated UUID so subcategory rows can
       // reference the correct parent.
@@ -600,8 +630,16 @@ export function AppProvider({ children }) {
       if (subInserts.length > 0) {
         const { data, error: subErr } = await supabase
           .from('subcategories').insert(subInserts).select()
-        if (subErr) console.error('seedDefaults — subcategories insert failed:', subErr)
-        else insertedSubs = data ?? []
+        if (subErr) {
+          const { error: undoErr } = await supabase.from('categories').delete()
+            .in('id', insertedCats.map(row => row.id)).eq('user_id', user.id)
+          if (!undoErr) { fail(subErr); return [] }
+          console.error('Failed to remove the starter categories again:', undoErr)
+          failSave('seed-categories', "Couldn't add your starter subcategories", subErr, {
+            text: "Couldn't add your starter subcategories. You can add them on the Categories page.",
+          })
+        }
+        insertedSubs = data ?? []
       }
       return (insertedCats ?? []).map(row => dbToCategory(row, insertedSubs))
     }
@@ -1198,136 +1236,194 @@ export function AppProvider({ children }) {
   // ── Categories ────────────────────────────────────────────────────────────────
 
   const addCategory = useCallback(async (category) => {
-    if (blocked()) return
+    if (blocked()) return false
     const sortOrder = categories.filter(c => c.type === category.type).length
 
-    const { data: row, error } = await supabase
-      .from('categories')
-      .insert({
-        user_id: user.id,
-        name: category.name,
-        type: category.type,
-        color: category.color ?? '#6366f1',
-        sort_order: sortOrder,
-      })
-      .select().single()
+    const { data: row, error } = await insertRow('categories', {
+      user_id: user.id,
+      name: category.name,
+      type: category.type,
+      color: category.color ?? '#6366f1',
+      sort_order: sortOrder,
+    })
 
-    if (error) { console.error('Failed to add category:', error); return }
+    if (error) {
+      return failSave('save-category', "Couldn't save the category", error, { reload: reloadCategories })
+    }
     setCategories(prev => [...prev, { ...row, subcategories: [] }])
-  }, [user, categories])
+    return true
+  }, [user, categories, failSave, reloadCategories])
 
   const updateCategory = useCallback(async (id, updates) => {
-    if (blocked()) return
-    const { error } = await supabase
-      .from('categories').update({ name: updates.name, color: updates.color })
-      .eq('id', id).eq('user_id', user.id) // defense-in-depth: RLS enforces this server-side too
-    if (error) { console.error('Failed to update category:', error); return }
-    setCategories(prev => prev.map(c => c.id === id ? { ...c, ...updates } : c))
-  }, [user])
+    if (blocked()) return false
+    // Only these two are saved. The type of an existing category never changes.
+    const fields = { name: updates.name, color: updates.color }
+    const { error } = await updateRows(supabase
+      .from('categories').update(fields)
+      .eq('id', id).eq('user_id', user.id)) // defense-in-depth: RLS enforces this server-side too
+    if (error) {
+      return failSave('save-category', "Couldn't save the category", error, { reload: reloadCategories })
+    }
+    setCategories(prev => prev.map(c => c.id === id ? { ...c, ...fields } : c))
+    return true
+  }, [user, failSave, reloadCategories])
+
+  // A category or subcategory delete also reaches budgets, transactions and rules
+  const reloadAfterDelete = useCallback(async () => {
+    const results = await Promise.all([reloadCategories(), reloadBudgets(), reloadRulesAndTransactions()])
+    return results.every(Boolean)
+  }, [reloadCategories, reloadBudgets, reloadRulesAndTransactions])
+
+  // Deleting a category or subcategory also deletes its budget amounts in every month
+  const dropBudgetAmounts = useCallback((categoryIds, subcategoryIds) => {
+    const without = (amounts, ids) =>
+      Object.fromEntries(Object.entries(amounts).filter(([id]) => !ids.includes(id)))
+    savedBudgetsRef.current = Object.fromEntries(
+      Object.entries(savedBudgetsRef.current).map(([monthKey, month]) => [monthKey, {
+        planned: without(month.planned, categoryIds),
+        subcategoryPlanned: without(month.subcategoryPlanned, subcategoryIds),
+      }]))
+    showBudgets(user.id)
+  }, [user, showBudgets])
 
   const deleteCategory = useCallback(async (id) => {
-    if (blocked()) return
-    // Subcategories and budget_plans cascade-delete from the DB schema
+    if (blocked()) return false
+    // Subcategories and budget_plans cascade-delete from the DB schema. The database
+    // refuses the delete while a transaction or a split uses the category. Categories.jsx
+    // checks that first, but another tab or device may have added one since.
     const { error } = await supabase.from('categories').delete()
       .eq('id', id).eq('user_id', user.id) // defense-in-depth: RLS enforces this server-side too
-    if (error) { console.error('Failed to delete category:', error); return }
+    if (error) {
+      const inUse = error.code === '23514' || error.code === '23503'
+      return failSave('delete-category', "Couldn't delete the category", error, {
+        text: inUse
+          ? "Couldn't delete the category because transactions still use it. Move them to another category first."
+          : undefined,
+        reload: reloadAfterDelete,
+      })
+    }
+    dropBudgetAmounts([id], categories.find(c => c.id === id)?.subcategories.map(s => s.id) ?? [])
     setCategories(prev => prev.filter(c => c.id !== id))
-  }, [user])
+    setRecurringRules(prev => prev.map(r => r.categoryId === id ? { ...r, categoryId: null, subcategoryId: null } : r))
+    return true
+  }, [user, categories, failSave, reloadAfterDelete, dropBudgetAmounts])
 
   const addSubcategory = useCallback(async (categoryId, name) => {
-    if (blocked()) return
+    if (blocked()) return false
     const category = categories.find(c => c.id === categoryId)
     const sortOrder = category?.subcategories.length ?? 0
 
-    const { data: row, error } = await supabase
-      .from('subcategories')
-      .insert({ category_id: categoryId, user_id: user.id, name, sort_order: sortOrder })
-      .select().single()
-
-    if (error) { console.error('Failed to add subcategory:', error); return }
+    const { data: row, error } = await insertRow('subcategories',
+      { category_id: categoryId, user_id: user.id, name, sort_order: sortOrder })
+    if (error) {
+      return failSave('save-subcategory', "Couldn't save the subcategory", error, { reload: reloadCategories })
+    }
     setCategories(prev => prev.map(c =>
       c.id === categoryId
         ? { ...c, subcategories: [...c.subcategories, { id: row.id, name: row.name }] }
         : c
     ))
-  }, [user, categories])
+    return true
+  }, [user, categories, failSave, reloadCategories])
 
   const updateSubcategory = useCallback(async (categoryId, subId, name) => {
-    if (blocked()) return
-    const { error } = await supabase.from('subcategories').update({ name })
-      .eq('id', subId).eq('user_id', user.id) // defense-in-depth: RLS enforces this server-side too
-    if (error) { console.error('Failed to update subcategory:', error); return }
+    if (blocked()) return false
+    const { error } = await updateRows(supabase.from('subcategories').update({ name })
+      .eq('id', subId).eq('user_id', user.id)) // defense-in-depth: RLS enforces this server-side too
+    if (error) {
+      return failSave('save-subcategory', "Couldn't save the subcategory", error, { reload: reloadCategories })
+    }
     setCategories(prev => prev.map(c =>
       c.id === categoryId
         ? { ...c, subcategories: c.subcategories.map(s => s.id === subId ? { ...s, name } : s) }
         : c
     ))
-  }, [user])
+    return true
+  }, [user, failSave, reloadCategories])
 
   const deleteSubcategory = useCallback(async (categoryId, subId) => {
-    if (blocked()) return
-    // budget_plans rows referencing this subcategory cascade-delete
+    if (blocked()) return false
+    // budget_plans rows referencing this subcategory cascade-delete. Transactions, splits
+    // and rules lose the subcategory (ON DELETE SET NULL), so local state must too: saving
+    // one with the old id would be refused.
     const { error } = await supabase.from('subcategories').delete()
       .eq('id', subId).eq('user_id', user.id) // defense-in-depth: RLS enforces this server-side too
-    if (error) { console.error('Failed to delete subcategory:', error); return }
+    if (error) {
+      return failSave('delete-subcategory', "Couldn't delete the subcategory", error, { reload: reloadAfterDelete })
+    }
+    const clear = (item) => item.subcategoryId === subId ? { ...item, subcategoryId: null } : item
+    dropBudgetAmounts([], [subId])
+    setTransactions(prev => prev.map(t => t.splits ? { ...t, splits: t.splits.map(clear) } : clear(t)))
+    setRecurringRules(prev => prev.map(clear))
     setCategories(prev => prev.map(c =>
       c.id === categoryId
         ? { ...c, subcategories: c.subcategories.filter(s => s.id !== subId) }
         : c
     ))
-  }, [user])
+    return true
+  }, [user, failSave, reloadAfterDelete, dropBudgetAmounts])
+
+  // Moves show at once and are saved one after another. `key` is the list being ordered.
+  // Each entry in orderEditsRef holds the newest unsaved order and `base`, the order that
+  // is saved as far as we know, which comes back if the save and the reload both fail.
+  const saveOrder = useCallback((key, table, categoryId, previousIds, ids) => {
+    const move = { categoryId, ids, base: orderEditsRef.current.get(key)?.base ?? previousIds }
+    orderEditsRef.current.set(key, move)
+    setCategories(prev => applyOrder(prev, move))
+
+    return orderQueueRef.current.save(key, move, async (saving) => {
+      // Every position is written, so the order is complete even after a partial failure
+      const results = await Promise.all(saving.ids.map((id, i) => updateRows(supabase
+        .from(table).update({ sort_order: i })
+        .eq('id', id).eq('user_id', user.id)))) // defense-in-depth
+      const error = results.find(r => r.error)?.error
+      const isNewest = () => orderEditsRef.current.get(key) === saving
+
+      if (!error) {
+        if (isNewest()) orderEditsRef.current.delete(key)
+        else if (orderEditsRef.current.has(key)) orderEditsRef.current.get(key).base = saving.ids
+        return true
+      }
+      // A newer move writes every position again, so only that one's result matters
+      if (!isNewest()) return failSave('save-order', "Couldn't save the new order", error, { quiet: true })
+      return failSave('save-order', "Couldn't save the new order", error, {
+        partial: true,
+        reload: async () => {
+          if (isNewest()) orderEditsRef.current.delete(key)
+          if (await reloadCategories()) return true
+          if (!orderEditsRef.current.has(key)) {
+            setCategories(prev => applyOrder(prev, { categoryId, ids: saving.base }))
+          }
+          return false
+        },
+      })
+    })
+  }, [user, failSave, reloadCategories])
 
   const moveCategory = useCallback(async (id, direction) => {
-    if (blocked()) return
-    const idx = categories.findIndex(c => c.id === id)
-    if (idx === -1) return
-    const type = categories[idx].type
-    const sameTypeIndices = categories.map((c, i) => i).filter(i => categories[i].type === type)
-    const posInGroup = sameTypeIndices.indexOf(idx)
-    const targetPos = direction === 'up' ? posInGroup - 1 : posInGroup + 1
-    if (targetPos < 0 || targetPos >= sameTypeIndices.length) return
-    const targetIdx = sameTypeIndices[targetPos]
+    if (blocked()) return false
+    const type = categories.find(c => c.id === id)?.type
+    const previousIds = categories.filter(c => c.type === type).map(c => c.id)
+    const from = previousIds.indexOf(id)
+    const to = direction === 'up' ? from - 1 : from + 1
+    if (from === -1 || to < 0 || to >= previousIds.length) return false
 
-    const next = [...categories]
-    ;[next[idx], next[targetIdx]] = [next[targetIdx], next[idx]]
-    setCategories(next) // optimistic
-
-    // Persist all sort_orders for this type group to keep them consistent
-    await Promise.all(
-      next
-        .filter(c => c.type === type)
-        .map((c, i) => supabase.from('categories').update({ sort_order: i })
-          .eq('id', c.id).eq('user_id', user.id)) // defense-in-depth
-    )
-  }, [user, categories])
+    const ids = [...previousIds]
+    ;[ids[from], ids[to]] = [ids[to], ids[from]]
+    return saveOrder(`type:${type}`, 'categories', null, previousIds, ids)
+  }, [categories, saveOrder])
 
   const moveSubcategory = useCallback(async (categoryId, fromSubId, toSubId) => {
-    if (blocked()) return
-    const previous = categories.find(c => c.id === categoryId)?.subcategories
-    if (!previous) return
-    const fromIdx = previous.findIndex(s => s.id === fromSubId)
-    const toIdx = previous.findIndex(s => s.id === toSubId)
-    if (fromIdx === -1 || toIdx === -1) return
+    if (blocked()) return false
+    const previousIds = categories.find(c => c.id === categoryId)?.subcategories.map(s => s.id) ?? []
+    const from = previousIds.indexOf(fromSubId)
+    const to = previousIds.indexOf(toSubId)
+    if (from === -1 || to === -1) return false
 
-    const subs = [...previous]
-    const [item] = subs.splice(fromIdx, 1)
-    subs.splice(toIdx, 0, item)
-    setCategories(prev => prev.map(c => c.id === categoryId ? { ...c, subcategories: subs } : c)) // optimistic
-
-    // Supabase queries are lazy: nothing is sent until they are awaited
-    const results = await Promise.all(
-      subs.map((s, i) => supabase.from('subcategories').update({ sort_order: i })
-        .eq('id', s.id).eq('user_id', user.id)) // defense-in-depth
-    )
-    const error = results.find(r => r.error)?.error
-    if (error) {
-      console.error('Failed to reorder subcategories:', error)
-      // Roll back, unless the list has changed again since this move
-      setCategories(prev => prev.map(c =>
-        c.id === categoryId && c.subcategories === subs ? { ...c, subcategories: previous } : c
-      ))
-    }
-  }, [user, categories])
+    const ids = [...previousIds]
+    ids.splice(to, 0, ...ids.splice(from, 1))
+    return saveOrder(`category:${categoryId}`, 'subcategories', categoryId, previousIds, ids)
+  }, [categories, saveOrder])
 
   // ── Clear month data ──────────────────────────────────────────────────────────
 

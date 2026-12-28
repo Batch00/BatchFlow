@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useRef } from 'react'
 import {
   DndContext, closestCenter,
   KeyboardSensor, PointerSensor, useSensor, useSensors,
@@ -15,6 +15,8 @@ import {
 } from 'lucide-react'
 import { useApp } from '../context/AppContext'
 import { hasSplits } from '../utils/budgetUtils'
+import { getMonthKey } from '../utils/formatters'
+import { getCategoryBlock, getCategoryDeleteText, getSubcategoryDeleteText } from '../utils/categoryUsage'
 import { disabledCls, readOnlyProps } from '../components/common/ReadOnly'
 import CategoryModal from '../components/categories/CategoryModal'
 
@@ -25,8 +27,9 @@ const ICON_BTN = 'p-2 sm:p-1.5 rounded-lg transition-colors'
 // ── SortableSubcategoryRow ────────────────────────────────────────────────────
 
 function SortableSubcategoryRow({ categoryId, sub, transactionCount, readOnly }) {
-  const { updateSubcategory, deleteSubcategory } = useApp()
+  const { updateSubcategory, deleteSubcategory, transactions, recurringRules, budgets } = useApp()
   const [editing, setEditing] = useState(false)
+  const savingRef = useRef(false) // Enter and blur can both commit
   const [value, setValue] = useState(sub.name)
 
   const {
@@ -41,10 +44,17 @@ function SortableSubcategoryRow({ categoryId, sub, transactionCount, readOnly })
 
   const startEdit = () => { if (readOnly) return; setValue(sub.name); setEditing(true) }
 
-  const commit = () => {
+  const commit = async () => {
+    if (savingRef.current) return
     const trimmed = value.trim()
-    if (trimmed && trimmed !== sub.name) updateSubcategory(categoryId, sub.id, trimmed)
-    else setValue(sub.name)
+    if (trimmed && trimmed !== sub.name) {
+      savingRef.current = true
+      const saved = await updateSubcategory(categoryId, sub.id, trimmed)
+      savingRef.current = false
+      if (!saved) return // keep the input open with what was typed
+    } else {
+      setValue(sub.name)
+    }
     setEditing(false)
   }
 
@@ -55,9 +65,7 @@ function SortableSubcategoryRow({ categoryId, sub, transactionCount, readOnly })
 
   const handleDelete = () => {
     if (readOnly) return
-    const msg = transactionCount > 0
-      ? `"${sub.name}" is used in ${transactionCount} transaction${transactionCount !== 1 ? 's' : ''}. Those transactions will keep their data but will no longer have a subcategory. Delete anyway?`
-      : `Delete subcategory "${sub.name}"?`
+    const msg = getSubcategoryDeleteText(sub, transactions, recurringRules, budgets, getMonthKey())
     if (window.confirm(msg)) deleteSubcategory(categoryId, sub.id)
   }
 
@@ -96,10 +104,10 @@ function SortableSubcategoryRow({ categoryId, sub, transactionCount, readOnly })
             autoFocus
             className="flex-1 min-w-0 text-sm text-slate-700 dark:text-slate-200 border border-indigo-300 dark:border-indigo-600 rounded-md px-2 py-0.5 outline-none focus:ring-2 focus:ring-indigo-200 bg-white dark:bg-slate-700"
           />
-          <button onClick={commit} className={`${ICON_BTN} text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-900/30 flex-shrink-0`} title="Save">
+          <button onMouseDown={e => e.preventDefault()} onClick={commit} className={`${ICON_BTN} text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-900/30 flex-shrink-0`} title="Save">
             <Check size={13} />
           </button>
-          <button onClick={() => { setValue(sub.name); setEditing(false) }} className={`${ICON_BTN} text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-700 flex-shrink-0`} title="Cancel">
+          <button onMouseDown={e => e.preventDefault()} onClick={() => { setValue(sub.name); setEditing(false) }} className={`${ICON_BTN} text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-700 flex-shrink-0`} title="Cancel">
             <X size={13} />
           </button>
         </>
@@ -141,11 +149,16 @@ function SortableSubcategoryRow({ categoryId, sub, transactionCount, readOnly })
 
 function AddSubcategoryInput({ onAdd, onCancel }) {
   const [value, setValue] = useState('')
+  const savingRef = useRef(false)
 
-  const commit = () => {
+  // onAdd closes this input once the subcategory is saved
+  const commit = async () => {
+    if (savingRef.current) return
     const trimmed = value.trim()
-    if (trimmed) onAdd(trimmed)
-    else onCancel()
+    if (!trimmed) { onCancel(); return }
+    savingRef.current = true
+    await onAdd(trimmed)
+    savingRef.current = false
   }
 
   return (
@@ -182,13 +195,18 @@ function CategoryCard({ category, isFirst, isLast, transactions, onEdit, onDelet
   const [addingSubcat, setAddingSubcat] = useState(false)
   const [nameEditing, setNameEditing] = useState(false)
   const [nameValue, setNameValue] = useState(category.name)
+  const savingNameRef = useRef(false) // Enter and blur can both commit
 
   const startNameEdit = () => { if (readOnly) return; setNameValue(category.name); setNameEditing(true) }
 
-  const commitName = () => {
+  const commitName = async () => {
+    if (savingNameRef.current) return
     const trimmed = nameValue.trim()
     if (trimmed && trimmed !== category.name) {
-      updateCategory(category.id, { name: trimmed, color: category.color })
+      savingNameRef.current = true
+      const saved = await updateCategory(category.id, { name: trimmed, color: category.color })
+      savingNameRef.current = false
+      if (!saved) return // keep the input open with what was typed
     } else {
       setNameValue(category.name)
     }
@@ -373,7 +391,7 @@ function CategoryCard({ category, isFirst, isLast, transactions, onEdit, onDelet
 
           {!readOnly && (addingSubcat ? (
             <AddSubcategoryInput
-              onAdd={name => { addSubcategory(category.id, name); setAddingSubcat(false) }}
+              onAdd={async name => { if (await addSubcategory(category.id, name)) setAddingSubcat(false) }}
               onCancel={() => setAddingSubcat(false)}
             />
           ) : (
@@ -395,7 +413,7 @@ function CategoryCard({ category, isFirst, isLast, transactions, onEdit, onDelet
 
 export default function Categories() {
   const {
-    categories, transactions, currentMonth,
+    categories, transactions, currentMonth, recurringRules, budgets,
     addCategory, updateCategory, deleteCategory, moveCategory,
     readOnly,
   } = useApp()
@@ -415,18 +433,14 @@ export default function Categories() {
   const openAdd = () => { if (readOnly) return; setEditingCategory(null); setModalOpen(true) }
   const openEdit = (cat) => { if (readOnly) return; setEditingCategory(cat); setModalOpen(true) }
 
-  const handleSave = (data) => {
-    if (editingCategory) updateCategory(editingCategory.id, data)
-    else addCategory(data)
-  }
+  const handleSave = (data) =>
+    editingCategory ? updateCategory(editingCategory.id, data) : addCategory(data)
 
   const handleDelete = (cat) => {
     if (readOnly) return
-    const count = transactions.filter(t => t.categoryId === cat.id).length
-    const msg = count > 0
-      ? `"${cat.name}" is used in ${count} transaction${count !== 1 ? 's' : ''}. Deleting it will not remove those transactions, but they will show an unknown category. Delete anyway?`
-      : `Delete "${cat.name}"? This will also remove all its subcategories.`
-    if (window.confirm(msg)) deleteCategory(cat.id)
+    const block = getCategoryBlock(cat, transactions, recurringRules)
+    if (block) { window.alert(block); return }
+    if (window.confirm(getCategoryDeleteText(cat, budgets, getMonthKey()))) deleteCategory(cat.id)
   }
 
   const renderSection = (title, cats) => {

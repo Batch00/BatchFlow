@@ -131,6 +131,8 @@ recurring_rules    - id, user_id, name, amount, type, category_id, subcategory_i
 
 Cascade deletes: category -> subcategories + budget_plans; transaction -> splits; subcategory -> budget_plans.
 
+Set to null on delete: transactions and recurring_rules lose a deleted category_id or subcategory_id; transaction_splits lose a deleted subcategory_id. `transactions_split_check` requires a category on every non-split transaction and `transaction_splits.category_id` is ON DELETE RESTRICT, so a category used by any transaction or split cannot be deleted. The app also refuses to delete one that a recurring rule uses (`utils/categoryUsage.js`).
+
 ## Data Model (app-side camelCase)
 ```js
 // Category

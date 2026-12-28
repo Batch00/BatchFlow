@@ -100,10 +100,14 @@ function AmountInput({ value: planned, onUpdate, readOnly, inputClass = '', disp
 
 function InlineNameInput({ value, onCommit, onCancel, className = '' }) {
   const [draft, setDraft] = useState(value)
+  const savingRef = useRef(false) // Enter and blur can both commit
 
-  const commit = () => {
-    const trimmed = draft.trim()
-    onCommit(trimmed || value)
+  // onCommit closes this input once the name is saved, and leaves it open otherwise
+  const commit = async () => {
+    if (savingRef.current) return
+    savingRef.current = true
+    await onCommit(draft.trim() || value)
+    savingRef.current = false
   }
 
   const handleKeyDown = (e) => {
@@ -152,9 +156,9 @@ function SubcategoryBudgetRow({ categoryId, subcategory, planned, onUpdate, read
 
   const startNameEdit = () => { if (!readOnly) setNameEditing(true) }
 
-  const commitName = (trimmed) => {
+  const commitName = async (trimmed) => {
     if (trimmed && trimmed !== subcategory.name) {
-      updateSubcategory(categoryId, subcategory.id, trimmed)
+      if (!await updateSubcategory(categoryId, subcategory.id, trimmed)) return
     }
     setNameEditing(false)
   }
@@ -195,9 +199,9 @@ function CategoryBudgetSection({ category, monthBudget, onUpdateCategory, onUpda
 
   const startNameEdit = () => { if (!readOnly) setNameEditing(true) }
 
-  const commitName = (trimmed) => {
+  const commitName = async (trimmed) => {
     if (trimmed && trimmed !== category.name) {
-      updateCategory(category.id, { name: trimmed, color: category.color })
+      if (!await updateCategory(category.id, { name: trimmed, color: category.color })) return
     }
     setNameEditing(false)
   }
