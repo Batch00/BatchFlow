@@ -98,7 +98,7 @@ supabase/
 
 **Pending transactions** - transactions have `isPending` and `scheduledDate` fields. Pending recurring instances are hidden until 1 day before `scheduledDate`. `isVisiblePending(t, tomorrowStr)` is a shared helper used in Dashboard and Transactions. Confirming a pending transaction shows a 5-second undo toast.
 
-**Recurring rules** - stored in `recurring_rules` table. `generateRecurringInstances(monthKey)` in AppContext creates pending transaction instances for the current month. `updateRecurringRule` updates ALL transaction rows for the rule (no `is_pending` filter), deletes pending instances, regenerates them, then calls `refreshTransactions()` to sync local state.
+**Recurring rules** - stored in `recurring_rules` table. `generateRecurringInstances(monthKey)` in AppContext creates pending transaction instances for the current month. Editing a rule never rewrites history: confirmed rows keep their amount, type, category, subcategory and notes whatever their date, and only take the merchant name (a rule with no merchant leaves them alone; confirmed splits are included). `getRuleFieldsForRow(rule, isPending)` in `recurringUtils.js` decides this. `updateRecurringRule` saves the rule, deletes its pending rows in every month, re-reads transactions, regenerates the viewed month from that fresh data (never from the refs, which may still hold the deleted rows), and updates the merchant on confirmed rows last. It stops at the first error, logs it, refreshes local state and returns null; on success it returns `{ rule, pendingRows }`. Pending rows in other months regenerate when that month is opened. `TransactionModal` sends the rule only the fields changed in the form, and never a note from a confirmed transaction (`mergeRuleEdit`), and because regenerated rows have new ids it applies an edit of a pending row to the new row with the same `scheduledDate`, or shows the save as failed if there is none.
 
 **Calendar** - `Calendar.jsx` shows all income for the month: recurring instances (`t.recurringRuleId !== null`) and confirmed one-time income (`!t.isPending`). Cash flow projects running daily balance using this same income set plus all confirmed expense transactions.
 
@@ -108,7 +108,7 @@ supabase/
 
 **Split transactions** - `categoryId: null` on the top-level object signals a split; `splits[]` holds `{ categoryId, subcategoryId, amount }`. Any count or filter query must check `t.splits ? t.splits.some(...) : t.categoryId === ...`.
 
-**`refreshTransactions`** - a useCallback in AppContext that re-fetches all transactions from Supabase and replaces local state. Called on Dashboard mount and after recurring rule updates.
+**`refreshTransactions`** - a useCallback in AppContext that re-fetches all transactions from Supabase and replaces local state. Returns the fetched transactions, or null on error. Called on Dashboard mount and during recurring rule updates.
 
 ## Database Schema
 Every table has `user_id`; RLS policies enforce per-user isolation server-side. **Schema changes must be done manually in the Supabase SQL editor - never from app code.**

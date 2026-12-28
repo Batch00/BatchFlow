@@ -2,8 +2,8 @@ import { useState, useEffect, useRef, useMemo } from 'react'
 import { flushSync } from 'react-dom'
 import { X, ChevronDown, Check, Search, RefreshCw } from 'lucide-react'
 import { useApp } from '../../context/AppContext'
-import { getTodayString } from '../../utils/formatters'
-import { FREQUENCY_LABELS } from '../../utils/recurringUtils'
+import { formatDate, getTodayString } from '../../utils/formatters'
+import { FREQUENCY_LABELS, mergeRuleEdit } from '../../utils/recurringUtils'
 import {
   getSubcategoryPlanned,
   getSubcategorySpent,
@@ -53,6 +53,13 @@ export default function TransactionModal({ isOpen, onClose, editingTransaction =
   const [isRecurring, setIsRecurring] = useState(false)
   const [recurringForm, setRecurringForm] = useState(emptyRecurring)
   const [recurringErrors, setRecurringErrors] = useState({})
+  const [saving, setSaving] = useState(false)
+
+  // The linked rule as it was when the form opened, and whether this form has tried
+  // to save it. A retry after a failure must send the rule again, because the first
+  // attempt may have been partly applied.
+  const openedRuleRef = useRef(null)
+  const ruleSentRef = useRef(false)
 
   // Ref for the scrollable picker panel - used to preserve scroll position
   const pickerScrollRef = useRef(null)
@@ -117,6 +124,8 @@ export default function TransactionModal({ isOpen, onClose, editingTransaction =
       // Pre-fill recurring section if this transaction is linked to a rule
       const ruleId = editingTransaction.recurringRuleId
       const rule = ruleId ? recurringRules.find(r => r.id === ruleId) : null
+      openedRuleRef.current = rule ?? null
+      ruleSentRef.current = false
       if (rule) {
         setIsRecurring(true)
         setRecurringForm({
@@ -319,6 +328,7 @@ export default function TransactionModal({ isOpen, onClose, editingTransaction =
 
   const handleSubmit = async (e) => {
     e.preventDefault()
+    if (saving) return
     const errs = validate()
     const recErrs = isRecurring && canBeRecurring ? validateRecurring() : {}
     if (Object.keys(errs).length > 0 || Object.keys(recErrs).length > 0) {
@@ -361,6 +371,16 @@ export default function TransactionModal({ isOpen, onClose, editingTransaction =
       }
     }
 
+    setErrors({})
+    setSaving(true)
+    const failSave = (message) => {
+      setErrors({ submit: message })
+      setSaving(false)
+    }
+
+    // Set when a rule update replaced the pending row being edited with a new one
+    let recreatedRow
+
     // Handle recurring rule create / update / detach
     if (isRecurring && canBeRecurring) {
       const singleSplit = form.splits[0]
@@ -380,8 +400,29 @@ export default function TransactionModal({ isOpen, onClose, editingTransaction =
 
       const existingRuleId = editingTransaction?.recurringRuleId
       if (existingRuleId) {
-        // Update the existing rule
-        await updateRecurringRule(existingRuleId, ruleData)
+        // Update the existing rule, but only with what was changed in this form
+        const openedRule = openedRuleRef.current
+        const ruleUpdates = openedRule
+          ? mergeRuleEdit(openedRule, editingTransaction, ruleData) ?? (ruleSentRef.current ? openedRule : null)
+          : ruleData
+        if (ruleUpdates) {
+          ruleSentRef.current = true
+          const saved = await updateRecurringRule(existingRuleId, ruleUpdates)
+          if (!saved) {
+            failSave('The recurring rule could not be fully saved, and your changes to this transaction were not saved. Please try again.')
+            return
+          }
+          // Saving a rule replaces its pending rows, so carry this edit over to the
+          // new row for the same scheduled date.
+          if (editingTransaction.isPending) {
+            const { scheduledDate, date } = editingTransaction
+            recreatedRow = saved.pendingRows.find(t => t.scheduledDate === scheduledDate)
+            if (!recreatedRow) {
+              failSave(`The rule was saved, but it did not create a pending transaction for ${formatDate(scheduledDate ?? date)}, so your changes to this transaction were not saved.`)
+              return
+            }
+          }
+        }
         payload.recurringRuleId = existingRuleId
       } else {
         // Create a new rule and link this transaction to it
@@ -396,10 +437,15 @@ export default function TransactionModal({ isOpen, onClose, editingTransaction =
     }
 
     if (editingTransaction) {
-      await updateTransaction(editingTransaction.id, payload)
+      const saved = await updateTransaction(recreatedRow?.id ?? editingTransaction.id, payload, recreatedRow)
+      if (!saved && editingTransaction.recurringRuleId) {
+        failSave('Your changes to this transaction could not be saved. Please try again.')
+        return
+      }
     } else {
       await addTransaction(payload)
     }
+    setSaving(false)
     onClose()
   }
 
@@ -871,13 +917,15 @@ export default function TransactionModal({ isOpen, onClose, editingTransaction =
 
                   {editingTransaction?.recurringRuleId && (
                     <p className="text-xs text-slate-400 dark:text-slate-500">
-                      Rule changes apply to future auto-generated instances. This instance is saved independently.
+                      Rule changes apply to pending and future transactions. Other confirmed ones only take the merchant name.
                     </p>
                   )}
                 </div>
               )}
             </div>
           )}
+
+          {errors.submit && <p role="alert" className="text-xs text-red-500">{errors.submit}</p>}
 
           {/* Actions */}
           <div className="flex gap-3 pt-1">
@@ -890,9 +938,10 @@ export default function TransactionModal({ isOpen, onClose, editingTransaction =
             </button>
             <button
               type="submit"
-              className="flex-1 px-4 py-2.5 text-sm font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 transition-colors"
+              disabled={saving}
+              className="flex-1 px-4 py-2.5 text-sm font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 transition-colors disabled:opacity-60"
             >
-              {editingTransaction ? 'Save Changes' : 'Add Transaction'}
+              {saving ? 'Saving...' : editingTransaction ? 'Save Changes' : 'Add Transaction'}
             </button>
           </div>
         </form>

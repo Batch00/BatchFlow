@@ -32,7 +32,7 @@ A personal zero-based budgeting web app. Plan income and expenses by category, l
 - **Transaction logging** - record transactions with amount, date, category, subcategory, merchant, and notes
 - **Split transactions** - split a single transaction across multiple categories and subcategories (e.g. a shopping trip covering groceries and clothing)
 - **Pending transactions** - transactions can be saved as pending and confirmed later; pending items are hidden until 1 day before their scheduled date; confirming shows a 5-second undo toast
-- **Recurring transactions** - define recurring rules (weekly, biweekly, monthly, etc.) and have pending instances generated automatically for the current month; editing a rule propagates name and amount changes to all past and future instances
+- **Recurring transactions** - define recurring rules (weekly, biweekly, monthly, etc.) and have pending instances generated automatically for the current month; editing a rule updates its pending and future transactions, while past confirmed ones keep their amount, category and notes and only take the merchant name
 - **Paycheck and calendar planning** - a calendar view shows all income (recurring and one-time confirmed) alongside daily cash flow projections
 - **Quick transaction entry** - floating action button on the Dashboard and Transactions pages opens the transaction form without navigating away
 - **Category management** - add, rename (inline double-click), reorder (arrow buttons), and delete income and expense categories
