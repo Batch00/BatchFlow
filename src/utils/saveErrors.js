@@ -8,7 +8,7 @@ export const NO_ROW_ERROR = { code: 'NO_ROW', message: 'The update matched no ro
 // supabase-js reports that as an error with `details` and an empty code. An answer
 // from the database always has a code, and one from a gateway has no `details`.
 export function isNoReply(error) {
-  return !!error && !error.code && 'details' in error
+  return typeof error === 'object' && error !== null && !error.code && 'details' in error
 }
 
 // problem is a full clause such as "Couldn't save the transaction"

@@ -159,3 +159,11 @@ test('one unlinked payment stands in for only one rule', () => {
   assert.deepEqual(missing(twins, [unlinked(), unlinked({ id: 'txn-2' })]), [])
   assert.deepEqual(missing(twins, [linked({ id: 'txn-2', recurringRuleId: 'a' }), unlinked()]), [])
 })
+
+test('a rule without a category takes it from the transaction form', () => {
+  const rule = { label: 'Gym', frequency: 'monthly', startDate: '2026-01-01', endDate: null, amount: 5, merchant: null, notes: null, type: 'expense', categoryId: null, subcategoryId: null }
+  const original = { amount: 5, merchant: null, notes: null, type: 'expense', categoryId: 'food', subcategoryId: 'snacks' }
+  const updates = mergeRuleEdit(rule, original, { ...rule, categoryId: 'food', subcategoryId: 'snacks' })
+  assert.equal(updates.categoryId, 'food')
+  assert.equal(updates.subcategoryId, 'snacks')
+})

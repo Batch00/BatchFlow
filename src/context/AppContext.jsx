@@ -363,6 +363,14 @@ export function AppProvider({ children }) {
     return true
   }, [user, showBudgets])
 
+  const reloadRecurringRules = useCallback(async () => {
+    const { data, error } = await fetchAll(() => freshRead(supabase
+      .from('recurring_rules').select('*').eq('user_id', user.id).order('created_at').order('id')))
+    if (error) { console.error('Failed to reload recurring rules:', error); return false }
+    setRecurringRules(data.map(dbToRecurringRule))
+    return true
+  }, [user])
+
   const reloadPaycheckPlans = useCallback(async () => {
     const { data, error } = await fetchAll(() => freshRead(supabase
       .from('paycheck_plans').select('*').eq('user_id', user.id).order('date').order('id')))
@@ -447,6 +455,11 @@ export function AppProvider({ children }) {
   const reloadTransactions = useCallback(
     async () => (await refreshTransactions({ fresh: true })) !== null, [refreshTransactions])
 
+  const reloadRulesAndTransactions = useCallback(async () => {
+    const results = await Promise.all([reloadRecurringRules(), reloadTransactions()])
+    return results.every(Boolean)
+  }, [reloadRecurringRules, reloadTransactions])
+
   // Refs so callbacks can read latest state without stale closures
   const transactionsRef = useRef(transactions)
   useEffect(() => { transactionsRef.current = transactions }, [transactions])
@@ -463,6 +476,8 @@ export function AppProvider({ children }) {
   // edit, before refs are updated with the freshly fetched data.
   // onlyRuleId limits the inserts to one rule; the others are still matched first, so
   // an unlinked payment that already stands in for one of them is not used twice.
+  // A failure is console only: this runs in the background, and the next load or month
+  // change tries again.
   // Returns { rows, error }: the instances it created, and any insert error.
 
   const generateRecurringInstances = useCallback(async (monthKey, txnsOverride, rulesOverride, onlyRuleId) => {
@@ -471,7 +486,9 @@ export function AppProvider({ children }) {
     const rules = rulesOverride ?? recurringRulesRef.current
     const currentTxns = txnsOverride ?? transactionsRef.current
 
-    const activeRules = rules.filter(r => !r.isPaused)
+    // A rule whose category was deleted is skipped. The database refuses a payment with
+    // no category, and that would reject the payments of every other rule with it.
+    const activeRules = rules.filter(r => !r.isPaused && r.categoryId)
     if (activeRules.length === 0) return { rows: [], error: null }
 
     const toInsert = getMissingOccurrences(activeRules, currentTxns, monthKey)
@@ -497,6 +514,8 @@ export function AppProvider({ children }) {
       // 23505 = unique_violation — instances already exist (race condition safety net)
       if (error.code !== '23505') {
         console.error('Failed to generate recurring instances:', error)
+      } else if (!onlyRuleId) {
+        await refreshTransactions() // show the ones another tab created
       }
       return { rows: [], error }
     }
@@ -510,7 +529,7 @@ export function AppProvider({ children }) {
       })
     }
     return { rows, error: null }
-  }, [user]) // eslint-disable-line react-hooks/exhaustive-deps
+  }, [user, refreshTransactions]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Initial load ────────────────────────────────────────────────────────────
 
@@ -900,32 +919,32 @@ export function AppProvider({ children }) {
 
   // ── Recurring Rules ───────────────────────────────────────────────────────────
 
-  const addRecurringRule = useCallback(async (ruleData) => {
+  const addRecurringRule = useCallback(async (ruleData, { quiet = false } = {}) => {
     if (blocked()) return null
-    const { data: row, error } = await supabase
-      .from('recurring_rules')
-      .insert({
-        user_id: user.id,
-        label: ruleData.label,
-        amount: ruleData.amount,
-        type: ruleData.type,
-        frequency: ruleData.frequency,
-        start_date: ruleData.startDate,
-        end_date: ruleData.endDate || null,
-        merchant: ruleData.merchant || null,
-        notes: ruleData.notes || null,
-        category_id: ruleData.categoryId || null,
-        subcategory_id: ruleData.subcategoryId || null,
-        is_paused: false,
-      })
-      .select()
-      .single()
+    const { data: row, error } = await insertRow('recurring_rules', {
+      user_id: user.id,
+      label: ruleData.label,
+      amount: ruleData.amount,
+      type: ruleData.type,
+      frequency: ruleData.frequency,
+      start_date: ruleData.startDate,
+      end_date: ruleData.endDate || null,
+      merchant: ruleData.merchant || null,
+      notes: ruleData.notes || null,
+      category_id: ruleData.categoryId || null,
+      subcategory_id: ruleData.subcategoryId || null,
+      is_paused: false,
+    })
 
-    if (error) { console.error('Failed to add recurring rule:', error); return null }
+    if (error) {
+      await failSave('save-recurring-rule', "Couldn't save the recurring rule", error,
+        { quiet, reload: reloadRecurringRules })
+      return null
+    }
     const newRule = dbToRecurringRule(row)
     setRecurringRules(prev => [...prev, newRule])
     return newRule
-  }, [user])
+  }, [user, failSave, reloadRecurringRules])
 
   // Saves a rule and applies it to its transactions. Confirmed rows are history and
   // only take the merchant name; pending rows are deleted and regenerated so they
@@ -933,11 +952,12 @@ export function AppProvider({ children }) {
   // Every step stops the save if it fails. Confirmed rows are written last, so a
   // failure anywhere leaves them unchanged. Returns null on failure, otherwise
   // { rule, pendingRows } with the regenerated rows, which have new ids.
-  const updateRecurringRule = useCallback(async (id, updates) => {
+  const updateRecurringRule = useCallback(async (id, updates, { quiet = false } = {}) => {
     if (blocked()) return null
-    const fail = async (step, error) => {
-      console.error(`Failed to update recurring rule (${step}):`, error)
-      await refreshTransactions()
+    const fail = async (step, error, partial = true) => {
+      console.error(`Updating the recurring rule stopped at: ${step}`)
+      await failSave('save-recurring-rule', "Couldn't save the recurring rule", error,
+        { quiet, partial, reload: reloadRulesAndTransactions })
       return null
     }
 
@@ -959,7 +979,7 @@ export function AppProvider({ children }) {
       .eq('user_id', user.id)
       .select()
       .single()
-    if (ruleErr) return fail('saving the rule', ruleErr)
+    if (ruleErr) return fail('saving the rule', ruleErr, false)
 
     const rule = dbToRecurringRule(row)
     setRecurringRules(prev => prev.map(r => r.id === id ? rule : r))
@@ -979,7 +999,7 @@ export function AppProvider({ children }) {
     // can still hold the deleted rows here, which would make the generator skip their
     // dates. Other months regenerate when they are next opened.
     const fresh = await refreshTransactions()
-    if (!fresh) return fail('reloading transactions', 'see the query error above')
+    if (!fresh) return fail('reloading transactions', { message: 'see the query error above' })
     const otherRules = recurringRulesRef.current.filter(r => r.id !== id)
     const { rows: pendingRows, error: insertErr } =
       await generateRecurringInstances(currentMonthRef.current, fresh, [...otherRules, rule], id)
@@ -1000,33 +1020,42 @@ export function AppProvider({ children }) {
     }
 
     return { rule, pendingRows }
-  }, [user, generateRecurringInstances, refreshTransactions])
+  }, [user, generateRecurringInstances, refreshTransactions, failSave, reloadRulesAndTransactions])
 
   const pauseRecurringRule = useCallback(async (id, isPaused) => {
-    if (blocked()) return
-    const { error } = await supabase
+    if (blocked()) return false
+    const { error } = await updateRows(supabase
       .from('recurring_rules')
       .update({ is_paused: isPaused })
       .eq('id', id)
-      .eq('user_id', user.id)
-    if (error) { console.error('Failed to pause/resume recurring rule:', error); return }
+      .eq('user_id', user.id))
+    if (error) {
+      return failSave('pause-recurring-rule', `Couldn't ${isPaused ? 'pause' : 'resume'} the recurring rule`, error,
+        { reload: reloadRecurringRules })
+    }
     setRecurringRules(prev => prev.map(r => r.id === id ? { ...r, isPaused } : r))
-  }, [user])
+    return true
+  }, [user, failSave, reloadRecurringRules])
 
-  // Returns true once the rule is deleted.
-  const deleteRecurringRule = useCallback(async (id) => {
-    if (blocked()) return
-    // Delete pending instances for this rule (confirmed instances stay, auto-detach via ON DELETE SET NULL)
-    await supabase.from('transactions')
+  const deleteRecurringRule = useCallback(async (id, { quiet = false } = {}) => {
+    if (blocked()) return false
+    const fail = (error, partial) =>
+      failSave('delete-recurring-rule', "Couldn't delete the recurring rule", error,
+        { quiet, partial, reload: reloadRulesAndTransactions })
+
+    // Delete pending instances for this rule (confirmed instances stay, auto-detach via
+    // ON DELETE SET NULL). If this fails the rule must stay, or its pending rows would
+    // lose their link to it and never be cleaned up.
+    const { error: pendingErr } = await supabase.from('transactions')
       .delete()
       .eq('recurring_rule_id', id)
       .eq('is_pending', true)
       .eq('user_id', user.id)
+    if (pendingErr) return fail(pendingErr)
 
     const { error } = await supabase.from('recurring_rules').delete()
       .eq('id', id).eq('user_id', user.id)
-
-    if (error) { console.error('Failed to delete recurring rule:', error); return }
+    if (error) return fail(error, true)
 
     // Remove pending instances from local state; detach confirmed instances
     setTransactions(prev =>
@@ -1036,25 +1065,25 @@ export function AppProvider({ children }) {
     )
     setRecurringRules(prev => prev.filter(r => r.id !== id))
     return true
-  }, [user])
+  }, [user, failSave, reloadRulesAndTransactions])
 
   // ── Paycheck Plans ────────────────────────────────────────────────────────────
 
   const addPaycheckPlan = useCallback(async ({ label, date, amount, monthKey }) => {
     if (blocked()) return null
-    const { data: row, error } = await supabase
-      .from('paycheck_plans')
-      .insert({ user_id: user.id, month_key: monthKey, date, amount, label })
-      .select()
-      .single()
-    if (error) { console.error('Failed to add paycheck plan:', error); return null }
+    const { data: row, error } = await insertRow('paycheck_plans',
+      { user_id: user.id, month_key: monthKey, date, amount, label })
+    if (error) {
+      await failSave('save-paycheck', "Couldn't save the paycheck", error, { reload: reloadPaycheckPlans })
+      return null
+    }
     const plan = dbToPaycheckPlan(row)
     setPaycheckPlans(prev => [...prev, plan])
     return plan
-  }, [user])
+  }, [user, failSave, reloadPaycheckPlans])
 
   const updatePaycheckPlan = useCallback(async (id, { label, date, amount }) => {
-    if (blocked()) return
+    if (blocked()) return false
     const { data: row, error } = await supabase
       .from('paycheck_plans')
       .update({ label, date, amount })
@@ -1062,21 +1091,27 @@ export function AppProvider({ children }) {
       .eq('user_id', user.id)
       .select()
       .single()
-    if (error) { console.error('Failed to update paycheck plan:', error); return }
+    if (error) {
+      return failSave('save-paycheck', "Couldn't save the paycheck", error, { reload: reloadPaycheckPlans })
+    }
     const updated = dbToPaycheckPlan(row)
     setPaycheckPlans(prev => prev.map(p => p.id === id ? updated : p))
-  }, [user])
+    return true
+  }, [user, failSave, reloadPaycheckPlans])
 
   const deletePaycheckPlan = useCallback(async (id) => {
-    if (blocked()) return
+    if (blocked()) return false
     const { error } = await supabase
       .from('paycheck_plans')
       .delete()
       .eq('id', id)
       .eq('user_id', user.id)
-    if (error) { console.error('Failed to delete paycheck plan:', error); return }
+    if (error) {
+      return failSave('delete-paycheck', "Couldn't delete the paycheck", error, { reload: reloadPaycheckPlans })
+    }
     setPaycheckPlans(prev => prev.filter(p => p.id !== id))
-  }, [user])
+    return true
+  }, [user, failSave, reloadPaycheckPlans])
 
   // ── Budgets ───────────────────────────────────────────────────────────────────
   // The screen shows `savedBudgets` with the unsaved edits on top (utils/budgetEdits),

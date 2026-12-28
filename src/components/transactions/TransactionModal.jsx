@@ -410,7 +410,7 @@ export default function TransactionModal({ isOpen, onClose, editingTransaction =
           : ruleData
         if (ruleUpdates) {
           ruleSentRef.current = true
-          const saved = await updateRecurringRule(existingRuleId, ruleUpdates)
+          const saved = await updateRecurringRule(existingRuleId, ruleUpdates, { quiet: true })
           if (!saved) {
             failSave('The recurring rule could not be fully saved, and your changes to this transaction were not saved. Please try again.')
             return
@@ -429,7 +429,7 @@ export default function TransactionModal({ isOpen, onClose, editingTransaction =
         payload.recurringRuleId = existingRuleId
       } else {
         // Create a new rule and link this transaction to it
-        createdRule = await addRecurringRule(ruleData)
+        createdRule = await addRecurringRule(ruleData, { quiet: true })
         if (!createdRule) {
           failSave('The recurring rule could not be saved, so nothing was changed. Please try again.')
           return
@@ -450,7 +450,7 @@ export default function TransactionModal({ isOpen, onClose, editingTransaction =
       ? await updateTransaction(recreatedRow?.id ?? editingTransaction.id, payload, recreatedRow, { quiet })
       : await addTransaction(payload, { quiet })
     if (!saved && createdRule) {
-      const removed = await deleteRecurringRule(createdRule.id)
+      const removed = await deleteRecurringRule(createdRule.id, { quiet: true })
       failSave(removed
         ? 'This transaction could not be saved, so the new recurring rule was removed. Please try again.'
         : `This transaction could not be saved, but the recurring rule "${createdRule.label}" was saved and could not be removed. Delete it on the Recurring page before you try again.`)
