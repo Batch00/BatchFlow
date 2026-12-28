@@ -106,3 +106,51 @@ export function getNextOccurrence(rule) {
   }
   return null
 }
+
+/**
+ * Decides which transaction columns a recurring rule writes to a linked row.
+ * Pending rows follow the rule completely. Confirmed rows are history: they only
+ * take the merchant name, and a rule with no merchant leaves them alone.
+ */
+export function getRuleFieldsForRow(rule, isPending) {
+  if (!isPending) return rule.merchant ? { merchant: rule.merchant } : {}
+  return {
+    amount: rule.amount,
+    type: rule.type,
+    merchant: rule.merchant || null,
+    notes: rule.notes || null,
+    category_id: rule.categoryId || null,
+    subcategory_id: rule.subcategoryId || null,
+  }
+}
+
+/**
+ * Builds the rule update for a save made from the transaction modal.
+ * A confirmed transaction can hold older values than its rule, so a field only
+ * reaches the rule when it was changed in the form. A note on a confirmed
+ * transaction belongs to that transaction and never reaches the rule. Type, category
+ * and subcategory move together so they can never be mixed from two sources.
+ *
+ * rule: the rule when the form opened. original: the transaction being edited.
+ * edited: the rule fields read from the form.
+ * Returns the full set of rule fields, or null when the rule does not change.
+ */
+export function mergeRuleEdit(rule, original, edited) {
+  const same = (a, b) => (a || null) === (b || null)
+  const changed = (...keys) => keys.some(k => !same(edited[k], original[k]))
+  const categorySource = changed('categoryId', 'subcategoryId') ? edited : rule
+
+  const updates = {
+    label: edited.label,
+    frequency: edited.frequency,
+    startDate: edited.startDate,
+    endDate: edited.endDate,
+    amount: changed('amount') ? edited.amount : rule.amount,
+    merchant: changed('merchant') ? edited.merchant : rule.merchant,
+    notes: original.isPending && changed('notes') ? edited.notes : rule.notes,
+    type: categorySource.type,
+    categoryId: categorySource.categoryId,
+    subcategoryId: categorySource.subcategoryId,
+  }
+  return Object.keys(updates).some(k => !same(updates[k], rule[k])) ? updates : null
+}

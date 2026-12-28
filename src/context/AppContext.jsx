@@ -4,7 +4,7 @@ import { useAuth } from './AuthContext'
 import { defaultCategories } from '../data/defaultCategories'
 import { getMonthKey } from '../utils/formatters'
 import { loadData, saveData } from '../utils/storage'
-import { getOccurrencesInMonth } from '../utils/recurringUtils'
+import { getOccurrencesInMonth, getRuleFieldsForRow } from '../utils/recurringUtils'
 import { fetchAll } from '../utils/fetchAll'
 import { TABLES, COLUMNS, buildBackupV2, validateBackup, convertV1ToV2, remapIds } from '../utils/backup'
 
@@ -209,19 +209,20 @@ export function AppProvider({ children }) {
   // ── refreshTransactions ──────────────────────────────────────────────────────
   // Re-fetches all transactions from Supabase and replaces local state.
   // Called by the Dashboard on mount to guarantee fresh data.
+  // Returns the fetched transactions, or null if the query failed.
 
   const refreshTransactions = useCallback(async () => {
-    if (!user) return
+    if (!user) return null
     const { data: txRows, error } = await fetchAll(() => supabase
       .from('transactions')
       .select('*, transaction_splits(*)')
       .eq('user_id', user.id)
       .order('date', { ascending: false })
       .order('id'))
-    if (error) console.error('refreshTransactions query error:', error)
-    if (!error && txRows) {
-      setTransactions(txRows.map(dbToTransaction))
-    }
+    if (error) { console.error('refreshTransactions query error:', error); return null }
+    const fresh = txRows.map(dbToTransaction)
+    setTransactions(fresh)
+    return fresh
   }, [user?.id]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Real-time subscription ────────────────────────────────────────────────────
@@ -286,17 +287,18 @@ export function AppProvider({ children }) {
 
   // ── Recurring instance generation ────────────────────────────────────────────
   // Generates pending transaction instances for a month from active recurring rules.
-  // txnsOverride / rulesOverride are used when calling right after loadAll() before
-  // refs are updated with the freshly fetched data.
+  // txnsOverride / rulesOverride are used when calling right after loadAll() or a rule
+  // edit, before refs are updated with the freshly fetched data.
+  // Returns { rows, error }: the instances it created, and any insert error.
 
   const generateRecurringInstances = useCallback(async (monthKey, txnsOverride, rulesOverride) => {
     // Read-only accounts never write instances — their pending rows are pre-seeded server-side
-    if (!user || blocked()) return
+    if (!user || blocked()) return { rows: [], error: null }
     const rules = rulesOverride ?? recurringRulesRef.current
     const currentTxns = txnsOverride ?? transactionsRef.current
 
     const activeRules = rules.filter(r => !r.isPaused)
-    if (activeRules.length === 0) return
+    if (activeRules.length === 0) return { rows: [], error: null }
 
     const toInsert = []
     for (const rule of activeRules) {
@@ -311,13 +313,8 @@ export function AppProvider({ children }) {
             user_id: user.id,
             date,
             scheduled_date: date,
-            amount: rule.amount,
-            type: rule.type,
-            merchant: rule.merchant || null,
-            notes: rule.notes || null,
+            ...getRuleFieldsForRow(rule, true),
             is_split: false,
-            category_id: rule.categoryId || null,
-            subcategory_id: rule.subcategoryId || null,
             recurring_rule_id: rule.id,
             is_pending: true,
           })
@@ -325,7 +322,7 @@ export function AppProvider({ children }) {
       }
     }
 
-    if (toInsert.length === 0) return
+    if (toInsert.length === 0) return { rows: [], error: null }
 
     const { data: inserted, error } = await supabase
       .from('transactions')
@@ -337,16 +334,18 @@ export function AppProvider({ children }) {
       if (error.code !== '23505') {
         console.error('Failed to generate recurring instances:', error)
       }
-      return
+      return { rows: [], error }
     }
 
-    if (inserted?.length) {
+    const rows = (inserted ?? []).map(dbToTransaction)
+    if (rows.length > 0) {
       setTransactions(prev => {
         const existingIds = new Set(prev.map(t => t.id))
-        const newOnes = inserted.filter(r => !existingIds.has(r.id)).map(dbToTransaction)
+        const newOnes = rows.filter(t => !existingIds.has(t.id))
         return newOnes.length > 0 ? [...newOnes, ...prev] : prev
       })
     }
+    return { rows, error: null }
   }, [user]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Initial load ────────────────────────────────────────────────────────────
@@ -553,10 +552,12 @@ export function AppProvider({ children }) {
     return newTransaction
   }, [user])
 
-  const updateTransaction = useCallback(async (id, updates) => {
+  // Returns true once saved. `row` is only needed for a transaction created moments
+  // ago, which transactionsRef may not hold yet.
+  const updateTransaction = useCallback(async (id, updates, row) => {
     if (blocked()) return
     // Use ref so we always read the latest transactions without stale closure
-    const existing = transactionsRef.current.find(t => t.id === id)
+    const existing = row ?? transactionsRef.current.find(t => t.id === id)
     if (!existing) return
 
     const isSplit = isSplitPayload(updates.categoryId, updates.splits)
@@ -660,6 +661,7 @@ export function AppProvider({ children }) {
     })
 
     setTransactions(prev => prev.map(t => t.id === id ? updatedTransaction : t))
+    return true
   }, [user])
 
   const deleteTransaction = useCallback(async (id) => {
@@ -725,9 +727,21 @@ export function AppProvider({ children }) {
     return newRule
   }, [user])
 
+  // Saves a rule and applies it to its transactions. Confirmed rows are history and
+  // only take the merchant name; pending rows are deleted and regenerated so they
+  // follow the rule completely (see getRuleFieldsForRow).
+  // Every step stops the save if it fails. Confirmed rows are written last, so a
+  // failure anywhere leaves them unchanged. Returns null on failure, otherwise
+  // { rule, pendingRows } with the regenerated rows, which have new ids.
   const updateRecurringRule = useCallback(async (id, updates) => {
     if (blocked()) return null
-    const { data: row, error } = await supabase
+    const fail = async (step, error) => {
+      console.error(`Failed to update recurring rule (${step}):`, error)
+      await refreshTransactions()
+      return null
+    }
+
+    const { data: row, error: ruleErr } = await supabase
       .from('recurring_rules')
       .update({
         label: updates.label,
@@ -745,46 +759,46 @@ export function AppProvider({ children }) {
       .eq('user_id', user.id)
       .select()
       .single()
+    if (ruleErr) return fail('saving the rule', ruleErr)
 
-    if (error) { console.error('Failed to update recurring rule:', error); return null }
-    const updatedRule = dbToRecurringRule(row)
-    setRecurringRules(prev => prev.map(r => r.id === id ? updatedRule : r))
-
-    // Write updated fields to every transaction instance tied to this rule —
-    // past confirmed and future pending alike — with no restriction on status or date.
-    // Split instances are excluded: they carry their categories in transaction_splits,
-    // so stamping a category_id on them would contradict is_split = true.
-    await supabase.from('transactions')
-      .update({
-        merchant: updates.merchant || null,
-        notes: updates.notes || null,
-        amount: updates.amount,
-        type: updates.type,
-        category_id: updates.categoryId || null,
-        subcategory_id: updates.subcategoryId || null,
-      })
-      .eq('recurring_rule_id', id)
-      .eq('is_split', false)
-      .eq('user_id', user.id)
+    const rule = dbToRecurringRule(row)
+    setRecurringRules(prev => prev.map(r => r.id === id ? rule : r))
 
     // Delete ALL pending instances for this rule. Patching fields in-place is not
     // enough because schedule changes (start_date / frequency / end_date) would leave
     // instances with stale scheduled_dates, causing duplicates the next time
     // generateRecurringInstances runs. Deleting and regenerating is always correct.
-    await supabase.from('transactions')
+    const { error: deleteErr } = await supabase.from('transactions')
       .delete()
       .eq('recurring_rule_id', id)
       .eq('is_pending', true)
       .eq('user_id', user.id)
+    if (deleteErr) return fail('deleting pending instances', deleteErr)
 
-    // Regenerate fresh pending instances for the current month based on the updated rule.
-    await generateRecurringInstances(currentMonthRef.current)
+    // Regenerate the viewed month from freshly read rows and the saved rule. The refs
+    // can still hold the deleted rows here, which would make the generator skip their
+    // dates. Other months regenerate when they are next opened.
+    const fresh = await refreshTransactions()
+    if (!fresh) return fail('reloading transactions', 'see the query error above')
+    const { rows: pendingRows, error: insertErr } =
+      await generateRecurringInstances(currentMonthRef.current, fresh, [rule])
+    if (insertErr) return fail('regenerating pending instances', insertErr)
 
-    // Re-fetch all transactions from Supabase so local state accurately reflects
-    // the bulk UPDATE above across all months and statuses.
-    await refreshTransactions()
+    const confirmedFields = getRuleFieldsForRow(rule, false)
+    if (Object.keys(confirmedFields).length > 0) {
+      const { error: confirmedErr } = await supabase.from('transactions')
+        .update(confirmedFields)
+        .eq('recurring_rule_id', id)
+        .not('is_pending', 'is', true) // also matches older rows where it is null
+        .eq('user_id', user.id)
+      if (confirmedErr) return fail('updating confirmed instances', confirmedErr)
+      // The only confirmed field is the merchant, which has the same name in app state
+      setTransactions(prev => prev.map(t =>
+        t.recurringRuleId === id && !t.isPending ? { ...t, ...confirmedFields } : t
+      ))
+    }
 
-    return updatedRule
+    return { rule, pendingRows }
   }, [user, generateRecurringInstances, refreshTransactions])
 
   const pauseRecurringRule = useCallback(async (id, isPaused) => {
