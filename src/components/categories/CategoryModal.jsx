@@ -23,6 +23,7 @@ export default function CategoryModal({ isOpen, onClose, onSave, editingCategory
   const [type, setType] = useState('expense')
   const [color, setColor] = useState(PRESET_COLORS[3])
   const [nameError, setNameError] = useState('')
+  const [saving, setSaving] = useState(false)
 
   useEffect(() => {
     if (!isOpen) return
@@ -38,11 +39,15 @@ export default function CategoryModal({ isOpen, onClose, onSave, editingCategory
     setNameError('')
   }, [isOpen, editingCategory])
 
-  const handleSubmit = (e) => {
+  // onSave resolves to false when the save failed; the form then stays open as it is
+  const handleSubmit = async (e) => {
     e.preventDefault()
+    if (saving) return
     if (!name.trim()) { setNameError('Name is required'); return }
-    onSave({ name: name.trim(), type, color })
-    onClose()
+    setSaving(true)
+    const saved = await onSave({ name: name.trim(), type, color })
+    setSaving(false)
+    if (saved) onClose()
   }
 
   if (!isOpen) return null
@@ -146,9 +151,10 @@ export default function CategoryModal({ isOpen, onClose, onSave, editingCategory
             </button>
             <button
               type="submit"
-              className="flex-1 px-4 py-2.5 text-sm font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 transition-colors"
+              disabled={saving}
+              className="flex-1 px-4 py-2.5 text-sm font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 transition-colors disabled:opacity-60"
             >
-              {editingCategory ? 'Save Changes' : 'Add Category'}
+              {saving ? 'Saving...' : editingCategory ? 'Save Changes' : 'Add Category'}
             </button>
           </div>
         </form>

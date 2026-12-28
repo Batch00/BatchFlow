@@ -39,8 +39,11 @@ export default defineConfig({
         globPatterns: ['**/*.{js,css,html,ico,png,svg,woff2}'],
         runtimeCaching: [
           {
-            // Network-first for Supabase API calls so data is always fresh
-            urlPattern: /^https:\/\/.*\.supabase\.co\/.*/i,
+            // Network-first for Supabase API calls so data is always fresh. Reloads
+            // after a failed save are sent with `no-store` (src/utils/freshRead.js)
+            // and skip this route, so an old copy is never shown as saved data.
+            urlPattern: ({ url, request }) =>
+              /^https:\/\/.*\.supabase\.co\/.*/i.test(url.href) && request.cache !== 'no-store',
             handler: 'NetworkFirst',
             options: { cacheName: 'supabase-api', networkTimeoutSeconds: 10 },
           },

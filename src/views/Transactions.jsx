@@ -99,11 +99,11 @@ export default function Transactions() {
     }
   }
 
-  const handleConfirm = useCallback((id) => {
+  const handleConfirm = useCallback(async (id) => {
     if (readOnly) return
     // Snapshot the transaction before confirming so undo can revert it
     const snapshot = currentMonthTransactions.find(t => t.id === id)
-    confirmTransaction(id)
+    if (!await confirmTransaction(id)) return
 
     // Clear any existing undo toast
     if (undoToast) clearTimeout(undoToast.timeoutId)
@@ -112,10 +112,10 @@ export default function Transactions() {
     setUndoToast({ id, timeoutId, snapshot })
   }, [currentMonthTransactions, confirmTransaction, undoToast, readOnly])
 
-  const handleConfirmAll = useCallback(() => {
+  const handleConfirmAll = useCallback(async () => {
     if (readOnly || dueIds.length === 0) return
     const ids = dueIds
-    setTransactionsPending(ids, false)
+    if (!await setTransactionsPending(ids, false)) return
 
     if (undoToast) clearTimeout(undoToast.timeoutId)
 

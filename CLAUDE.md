@@ -24,7 +24,8 @@ npm run preview
 src/
 ├── context/
 │   ├── AppContext.jsx       # All app state + Supabase CRUD; useApp() hook
-│   └── AuthContext.jsx      # Supabase auth; useAuth() hook; invite detection
+│   ├── AuthContext.jsx      # Supabase auth; useAuth() hook; invite detection
+│   └── ToastContext.jsx     # The app-wide failed-save message; useErrorToast() hook
 ├── lib/
 │   └── supabase.js          # Supabase client (VITE_SUPABASE_URL + VITE_SUPABASE_ANON_KEY)
 ├── data/
@@ -53,6 +54,7 @@ src/
     └── Settings.jsx          # Install prompt, account, preferences, data export/import, admin invite panel
 
 supabase/
+├── copy_budget.sql           # copy_budget(): copies a month's budget in one transaction
 ├── demo_data.sql             # Demo account: read-only triggers + rolling monthly data
 ├── manual/                   # One-off SQL scripts, run by hand in the SQL editor
 └── functions/
@@ -66,6 +68,8 @@ supabase/
 ## Architecture
 
 **`AppContext.jsx`** - single source of truth: `categories`, `transactions`, `budgets`, `currentMonth`. All CRUD talks directly to Supabase. `currentMonth` is persisted to localStorage; all other state comes from Supabase.
+
+**Failed saves** - every mutation checks the error of every database call and returns something truthy only when it worked. A failure goes through `failSave(action, problem, error, options)` in `AppContext`: the raw error goes to the console, the user sees one plain message (`ToastContext.jsx`, one line per `action`), and what the save touched is reloaded so the screen matches the database. Never show a raw database error. Pass `quiet: true` when the caller shows its own message, as `TransactionModal` does for recurring transactions, so one failure never shows two. Forms stay open with their input unless the save returned something truthy. An update that matches no row is a failure (`updateRows`); a delete that matches no row is a success. Inserts use `insertRow`, which finds a row that was saved even though the reply was lost. Background work (generating pending payments, saving the theme) only logs its failures. Reloads after a failed save use `freshRead` (`utils/freshRead.js`), which skips the service worker's offline copy; normal reads must not.
 
 **`AuthContext.jsx`** - wraps Supabase auth; exposes `user`, `loading`, `needsPasswordSetup`, `clearNeedsPasswordSetup`, `signIn`, `signOut`, `updateEmail`, `updatePassword`. No `signUp` - account creation is invite-only. On mount, reads the URL hash before calling `getSession()`; if `type=invite` is present and a session exists, sets `needsPasswordSetup: true` and strips the hash from the URL.
 
@@ -85,7 +89,7 @@ supabase/
 
 **Over-budget rule** - the only condition that triggers red or an "over" flag anywhere in the app is `spent - planned > 0.01`. Never use raw `>` without the 0.01 guard. At-budget (spent === planned, including floating-point near-equals) must always be treated as fully on-budget, not over.
 
-**Budget writes** use optimistic updates - local state updates immediately, Supabase write is background. Budget plans use DELETE + INSERT (not upsert) to avoid partial unique-index conflicts.
+**Budget writes** show immediately and save in the background. `budgets` is the saved budgets (`savedBudgetsRef`) with the unsaved edits on top (`utils/budgetEdits.js`), so a failed save falls back to the saved amount without touching a newer edit. All budget writes go through one queue (`utils/saveQueue.js`), so they never overlap and the last value typed wins. An amount is an UPDATE, then an INSERT if no row matched, then an UPDATE again on a unique violation; never delete first, and never upsert, because the unique indexes are partial. Unsaved edits are kept in `batchflow:unsavedBudget:<user id>` until confirmed and are saved on the next load if the app was closed in the middle. `copyBudget` calls `public.copy_budget` (`supabase/copy_budget.sql`), which replaces the target month in one transaction and must be deployed before the app.
 
 **Default category seeding** - `seedDefaults()` in AppContext runs only when `catRows.length === 0` after `loadAll()`. It performs a fresh count query against the database before inserting to prevent duplicate seeding if `loadAll()` is called twice concurrently (which can happen during the invite redirect).
 
@@ -99,7 +103,7 @@ supabase/
 
 **Pending transactions** - transactions have `isPending` and `scheduledDate` fields. Pending recurring instances are hidden until 1 day before `scheduledDate`. `isVisiblePending(t, tomorrowStr)` is a shared helper used in Dashboard and Transactions. Confirming a pending transaction shows a 5-second undo toast.
 
-**Recurring rules** - stored in `recurring_rules` table. `generateRecurringInstances(monthKey)` in AppContext creates pending transaction instances for the current month, for the dates listed by `getMissingOccurrences`. A date is filled by a row with that rule id and `scheduledDate`, so a transaction that becomes recurring must save a `scheduledDate`: `getScheduledDateForRule(rule, date)` gives the rule's nearest occurrence in the same month, or the transaction date if there is none. `updateTransaction` writes `scheduledDate` only when it is provided. Turning recurring off unlinks a payment but keeps its `scheduledDate`, so it still fills that date for one rule while its type, merchant, category and subcategory match the rule. If the rule cannot be created the modal saves nothing; if the transaction then fails to save, the modal removes the new rule. Editing a rule never rewrites history: confirmed rows keep their amount, type, category, subcategory and notes whatever their date, and only take the merchant name (a rule with no merchant leaves them alone; confirmed splits are included). `getRuleFieldsForRow(rule, isPending)` in `recurringUtils.js` decides this. `updateRecurringRule` saves the rule, deletes its pending rows in every month, re-reads transactions, regenerates the viewed month from that fresh data (never from the refs, which may still hold the deleted rows), and updates the merchant on confirmed rows last. It stops at the first error, logs it, refreshes local state and returns null; on success it returns `{ rule, pendingRows }`. Pending rows in other months regenerate when that month is opened. `TransactionModal` sends the rule only the fields changed in the form, and never a note from a confirmed transaction (`mergeRuleEdit`), and because regenerated rows have new ids it applies an edit of a pending row to the new row with the same `scheduledDate`, or shows the save as failed if there is none.
+**Recurring rules** - stored in `recurring_rules` table. `generateRecurringInstances(monthKey)` in AppContext creates pending transaction instances for the current month, for the dates listed by `getMissingOccurrences`. A date is filled by a row with that rule id and `scheduledDate`, so a transaction that becomes recurring must save a `scheduledDate`: `getScheduledDateForRule(rule, date)` gives the rule's nearest occurrence in the same month, or the transaction date if there is none. `updateTransaction` writes `scheduledDate` only when it is provided. Turning recurring off unlinks a payment but keeps its `scheduledDate`, so it still fills that date for one rule while its type, merchant, category and subcategory match the rule. If the rule cannot be created the modal saves nothing; if the transaction then fails to save, the modal removes the new rule. Editing a rule never rewrites history: confirmed rows keep their amount, type, category, subcategory and notes whatever their date, and only take the merchant name (a rule with no merchant leaves them alone; confirmed splits are included). `getRuleFieldsForRow(rule, isPending)` in `recurringUtils.js` decides this. `updateRecurringRule` saves the rule, deletes its pending rows in every month, re-reads transactions, regenerates the viewed month from that fresh data (never from the refs, which may still hold the deleted rows), and updates the merchant on confirmed rows last. It stops at the first error, shows the save error, reloads rules and transactions and returns null; on success it returns `{ rule, pendingRows }`. Pending rows in other months regenerate when that month is opened. A rule with no category (its category was deleted) is skipped by the generator, because the database refuses a payment without one and would reject the whole batch; the Recurring page shows that it needs a category. `TransactionModal` sends the rule only the fields changed in the form, and never a note from a confirmed transaction (`mergeRuleEdit`), and because regenerated rows have new ids it applies an edit of a pending row to the new row with the same `scheduledDate`, or shows the save as failed if there is none.
 
 **Calendar** - `Calendar.jsx` shows all income for the month: recurring instances (`t.recurringRuleId !== null`) and confirmed one-time income (`!t.isPending`). Cash flow projects running daily balance using this same income set plus all confirmed expense transactions.
 
@@ -126,6 +130,8 @@ recurring_rules    - id, user_id, name, amount, type, category_id, subcategory_i
 ```
 
 Cascade deletes: category -> subcategories + budget_plans; transaction -> splits; subcategory -> budget_plans.
+
+Set to null on delete: transactions and recurring_rules lose a deleted category_id or subcategory_id; transaction_splits lose a deleted subcategory_id. `transactions_split_check` requires a category on every non-split transaction and `transaction_splits.category_id` is ON DELETE RESTRICT, so a category used by any transaction or split cannot be deleted. The app also refuses to delete one that a recurring rule uses (`utils/categoryUsage.js`).
 
 ## Data Model (app-side camelCase)
 ```js

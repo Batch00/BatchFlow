@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useRef, useEffect } from 'react'
 import { RotateCcw, Check, X } from 'lucide-react'
 import { useApp } from '../context/AppContext'
 import { formatCurrency, formatMonthLabel } from '../utils/formatters'
@@ -22,15 +22,36 @@ function AmountInput({ value: planned, onUpdate, readOnly, inputClass = '', disp
   const [editing, setEditing] = useState(false)
   const [value, setValue] = useState('')
 
+  // What to save if the page closes, or the row goes away, before the input loses focus
+  const draftRef = useRef(null) // null when there is nothing typed to save
+  const onUpdateRef = useRef(onUpdate)
+  useEffect(() => { onUpdateRef.current = onUpdate })
+
+  const toAmount = (text) => Math.max(0, parseFloat(text) || 0)
+
+  useEffect(() => {
+    if (!editing) return
+    const saveDraft = () => {
+      if (draftRef.current === null) return
+      onUpdateRef.current(toAmount(draftRef.current))
+      draftRef.current = null
+    }
+    window.addEventListener('pagehide', saveDraft)
+    return () => {
+      window.removeEventListener('pagehide', saveDraft)
+      saveDraft()
+    }
+  }, [editing])
+
   const commit = () => {
-    const num = Math.max(0, parseFloat(value) || 0)
-    onUpdate(num)
+    draftRef.current = null
+    onUpdate(toAmount(value))
     setEditing(false)
   }
 
   const handleKeyDown = (e) => {
     if (e.key === 'Enter') e.target.blur()
-    if (e.key === 'Escape') { setEditing(false) }
+    if (e.key === 'Escape') { draftRef.current = null; setEditing(false) }
   }
 
   if (editing && !readOnly) {
@@ -41,7 +62,7 @@ function AmountInput({ value: planned, onUpdate, readOnly, inputClass = '', disp
         step="0.01"
         inputMode="decimal"
         value={value}
-        onChange={e => setValue(e.target.value)}
+        onChange={e => { draftRef.current = e.target.value; setValue(e.target.value) }}
         onBlur={commit}
         onKeyDown={handleKeyDown}
         autoFocus
@@ -79,10 +100,14 @@ function AmountInput({ value: planned, onUpdate, readOnly, inputClass = '', disp
 
 function InlineNameInput({ value, onCommit, onCancel, className = '' }) {
   const [draft, setDraft] = useState(value)
+  const savingRef = useRef(false) // Enter and blur can both commit
 
-  const commit = () => {
-    const trimmed = draft.trim()
-    onCommit(trimmed || value)
+  // onCommit closes this input once the name is saved, and leaves it open otherwise
+  const commit = async () => {
+    if (savingRef.current) return
+    savingRef.current = true
+    await onCommit(draft.trim() || value)
+    savingRef.current = false
   }
 
   const handleKeyDown = (e) => {
@@ -131,9 +156,9 @@ function SubcategoryBudgetRow({ categoryId, subcategory, planned, onUpdate, read
 
   const startNameEdit = () => { if (!readOnly) setNameEditing(true) }
 
-  const commitName = (trimmed) => {
+  const commitName = async (trimmed) => {
     if (trimmed && trimmed !== subcategory.name) {
-      updateSubcategory(categoryId, subcategory.id, trimmed)
+      if (!await updateSubcategory(categoryId, subcategory.id, trimmed)) return
     }
     setNameEditing(false)
   }
@@ -174,9 +199,9 @@ function CategoryBudgetSection({ category, monthBudget, onUpdateCategory, onUpda
 
   const startNameEdit = () => { if (!readOnly) setNameEditing(true) }
 
-  const commitName = (trimmed) => {
+  const commitName = async (trimmed) => {
     if (trimmed && trimmed !== category.name) {
-      updateCategory(category.id, { name: trimmed, color: category.color })
+      if (!await updateCategory(category.id, { name: trimmed, color: category.color })) return
     }
     setNameEditing(false)
   }

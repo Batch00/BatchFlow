@@ -6,6 +6,7 @@ import {
 } from 'lucide-react'
 import { useApp } from '../context/AppContext'
 import { useAuth } from '../context/AuthContext'
+import { useErrorToast } from '../context/ToastContext'
 import { supabase } from '../lib/supabase'
 import { loadData, saveData } from '../utils/storage'
 import { formatMonthLabel, getTodayString } from '../utils/formatters'
@@ -78,6 +79,7 @@ export default function Settings() {
     theme, setTheme,
   } = useApp()
   const { user, updateEmail, updatePassword, isDemoMode } = useAuth()
+  const { showError } = useErrorToast()
 
   // ── Install App ─────────────────────────────────────────────────────────────
 
@@ -198,7 +200,7 @@ export default function Settings() {
   const [clearConfirm, setClearConfirm] = useState(false)
   const [clearLoading, setClearLoading] = useState(false)
   const [clearDone, setClearDone] = useState(false)
-  const [clearError, setClearError] = useState(false)
+  const [clearError, setClearError] = useState(null) // null | 'reloaded' | 'stale'
 
   const prepareExport = useCallback(async () => {
     const id = ++exportReadId.current
@@ -280,7 +282,8 @@ export default function Settings() {
       })
       .catch(err => {
         setImporting(false)
-        setRestoreResult({ error: err?.message || 'The restore failed.', changed: 'unknown' })
+        console.error('Restore failed:', err)
+        setRestoreResult({ error: 'The restore did not finish.', changed: 'unknown' })
       })
   }
 
@@ -295,12 +298,12 @@ export default function Settings() {
   async function handleClearMonth() {
     if (isDemoMode) return
     setClearLoading(true)
-    setClearError(false)
+    setClearError(null)
     const result = await clearMonthData(clearMonthKey)
     setClearLoading(false)
     setClearConfirm(false)
     if (result?.error) {
-      setClearError(true)
+      setClearError(result.reloaded ? 'reloaded' : 'stale')
       return
     }
     setClearDone(true)
@@ -391,10 +394,13 @@ export default function Settings() {
     const { data, error } = await supabase.functions.invoke('admin-revoke', {
       body: { userId },
     })
-    if (!error && !data?.error) {
-      setInvitedUsers(prev => prev.filter(u => u.id !== userId))
-    }
     setRevokingId(null)
+    if (error || data?.error) {
+      console.error('admin-revoke failed:', error ?? data.error)
+      showError('revoke-user', "Couldn't remove the user. Please try again.")
+      return
+    }
+    setInvitedUsers(prev => prev.filter(u => u.id !== userId))
     setRevokeConfirmId(null)
   }
 
@@ -1027,7 +1033,9 @@ export default function Settings() {
               <div className="mt-2 p-3 bg-red-50 dark:bg-red-900/30 border border-red-200 dark:border-red-800 rounded-lg flex items-start gap-2">
                 <AlertTriangle size={14} className="text-red-500 mt-0.5 shrink-0" />
                 <p className="text-sm text-red-700 dark:text-red-300">
-                  Could not clear data for {formatMonthLabel(clearMonthKey)}. Reload the page to see what remains, then try again.
+                  Could not clear all data for {formatMonthLabel(clearMonthKey)}. {clearError === 'reloaded'
+                    ? 'The app now shows what remains. Please try again.'
+                    : 'Reload the page to see what remains, then try again.'}
                 </p>
               </div>
             )}

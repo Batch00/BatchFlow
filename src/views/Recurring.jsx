@@ -72,6 +72,7 @@ function RuleModal({ isOpen, onClose, editingRule }) {
 
   const handleSubmit = async (e) => {
     e.preventDefault()
+    if (saving) return
     const errs = validate()
     if (Object.keys(errs).length > 0) { setErrors(errs); return }
 
@@ -89,13 +90,11 @@ function RuleModal({ isOpen, onClose, editingRule }) {
       notes: form.notes.trim() || null,
     }
 
-    if (editingRule) {
-      await updateRecurringRule(editingRule.id, ruleData)
-    } else {
-      await addRecurringRule(ruleData)
-    }
+    const saved = editingRule
+      ? await updateRecurringRule(editingRule.id, ruleData)
+      : await addRecurringRule(ruleData)
     setSaving(false)
-    onClose()
+    if (saved) onClose()
   }
 
   if (!isOpen) return null
@@ -367,8 +366,7 @@ export default function Recurring() {
   }
 
   const handleDelete = async (id) => {
-    await deleteRecurringRule(id)
-    setConfirmDeleteId(null)
+    if (await deleteRecurringRule(id)) setConfirmDeleteId(null)
   }
 
   const sortedRules = [...recurringRules].sort((a, b) => {
@@ -438,6 +436,7 @@ export default function Recurring() {
             const subName = getSubcategoryName(rule.categoryId, rule.subcategoryId)
             const nextDate = getNextOccurrence(rule)
             const pendingCount = getPendingCount(rule.id)
+            const needsCategory = !categories.some(c => c.id === rule.categoryId)
 
             return (
               <div
@@ -472,14 +471,24 @@ export default function Recurring() {
                           Paused
                         </span>
                       )}
+                      {needsCategory && (
+                        <span className="text-xs font-medium bg-red-100 dark:bg-red-900/40 text-red-700 dark:text-red-400 px-2 py-0.5 rounded-full flex-shrink-0">
+                          Needs a category
+                        </span>
+                      )}
                     </div>
+                    {needsCategory && (
+                      <p className="mt-0.5 text-xs text-red-600 dark:text-red-400 leading-snug">
+                        No payments are created until you edit this rule and choose a category.
+                      </p>
+                    )}
 
                     <MetaLine parts={[
                       <span className={`font-medium whitespace-nowrap tabular-nums ${rule.type === 'income' ? 'text-emerald-600' : 'text-slate-600 dark:text-slate-300'}`}>
                         {formatSignedCurrency(rule.amount, rule.type)}
                       </span>,
                       <span className="whitespace-nowrap">{FREQUENCY_LABELS[rule.frequency]}</span>,
-                      <span>{catName}{subName ? ` · ${subName}` : ''}</span>,
+                      needsCategory ? null : <span>{catName}{subName ? ` · ${subName}` : ''}</span>,
                       // Most rules name the merchant the same as the label; only worth
                       // a slot when it actually says something new.
                       rule.merchant && rule.merchant.toLowerCase() !== rule.label.toLowerCase()
@@ -488,7 +497,7 @@ export default function Recurring() {
                     ]} />
 
                     <MetaLine parts={[
-                      nextDate && !rule.isPaused
+                      nextDate && !rule.isPaused && !needsCategory
                         ? <span className="text-indigo-500 dark:text-indigo-400 whitespace-nowrap">Next {formatDate(nextDate)}</span>
                         : null,
                       !nextDate && !rule.isPaused && rule.endDate

@@ -171,7 +171,9 @@ export function getRuleFieldsForRow(rule, isPending) {
  * A confirmed transaction can hold older values than its rule, so a field only
  * reaches the rule when it was changed in the form. A note on a confirmed
  * transaction belongs to that transaction and never reaches the rule. Type, category
- * and subcategory move together so they can never be mixed from two sources.
+ * and subcategory move together so they can never be mixed from two sources. A rule
+ * whose category was deleted takes them from the form, because it creates no payments
+ * until it has a category again.
  *
  * rule: the rule when the form opened. original: the transaction being edited.
  * edited: the rule fields read from the form.
@@ -180,7 +182,7 @@ export function getRuleFieldsForRow(rule, isPending) {
 export function mergeRuleEdit(rule, original, edited) {
   const same = (a, b) => (a || null) === (b || null)
   const changed = (...keys) => keys.some(k => !same(edited[k], original[k]))
-  const categorySource = changed('categoryId', 'subcategoryId') ? edited : rule
+  const categorySource = changed('categoryId', 'subcategoryId') || !rule.categoryId ? edited : rule
 
   const updates = {
     label: edited.label,
