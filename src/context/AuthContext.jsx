@@ -1,5 +1,5 @@
 import { createContext, useContext, useState, useEffect } from 'react'
-import { supabase } from '../lib/supabase'
+import { supabase, sessionGuard, AUTH_STORAGE_KEY } from '../lib/supabase'
 
 const AuthContext = createContext(null)
 
@@ -26,10 +26,21 @@ export function AuthProvider({ children }) {
 
     // Keep user state in sync with Supabase auth events (sign in, sign out, token refresh)
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
+      // A late token refresh of a session that was signed out on this device
+      if (session && sessionGuard.isEnded(session)) return
       setUser(session?.user ?? null)
     })
 
-    return () => subscription.unsubscribe()
+    // Another tab signed out without help from supabase-js, so there was no auth event
+    const onStorage = (e) => {
+      if (e.key === AUTH_STORAGE_KEY && e.newValue === null) setUser(null)
+    }
+    window.addEventListener('storage', onStorage)
+
+    return () => {
+      subscription.unsubscribe()
+      window.removeEventListener('storage', onStorage)
+    }
   }, [])
 
   const isDemoMode = !!(user && import.meta.env.VITE_DEMO_USER_ID && user.id === import.meta.env.VITE_DEMO_USER_ID)
@@ -60,9 +71,13 @@ export function AuthProvider({ children }) {
   // signUp is intentionally absent — account creation is invite-only.
   // New users are created exclusively via the admin invite flow in Settings.
 
-  // Every visitor shares the demo account, and the default scope would end all of
-  // their sessions.
-  const signOut = () => supabase.auth.signOut(isDemoMode ? { scope: 'local' } : undefined)
+  // Always local. All the Batch Apps share one Supabase user, and every visitor
+  // shares the demo account, so the default scope would end the session in every
+  // app on every device. The guard also clears this device when that fails.
+  const signOut = async () => {
+    await sessionGuard.signOut(supabase.auth)
+    setUser(null)
+  }
 
   const updateEmail = (newEmail) =>
     supabase.auth.updateUser({ email: newEmail })
