@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { X, Eye } from 'lucide-react'
 import { useAuth } from '../../context/AuthContext'
+import { REQUEST_ACCESS_ENABLED } from '../../config'
 
 export default function DemoBanner() {
   const { isDemoMode } = useAuth()
@@ -19,9 +20,9 @@ export default function DemoBanner() {
           rel="noopener noreferrer"
           className="underline font-medium hover:text-amber-900 dark:hover:text-amber-100 transition-colors whitespace-nowrap"
         >
-          Request access
-        </a>{' '}
-        to build your own budget.
+          {REQUEST_ACCESS_ENABLED ? 'Request access' : 'See more at batch-apps.com'}
+        </a>
+        {REQUEST_ACCESS_ENABLED && ' to build your own budget.'}
       </p>
       <button
         onClick={() => setDismissed(true)}
