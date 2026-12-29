@@ -1,5 +1,5 @@
 import { createContext, useContext, useState, useEffect, useCallback, useMemo, useRef } from 'react'
-import { supabase } from '../lib/supabase'
+import { supabase, sessionGuard } from '../lib/supabase'
 import { useAuth } from './AuthContext'
 import { useErrorToast } from './ToastContext'
 import { defaultCategories } from '../data/defaultCategories'
@@ -1169,6 +1169,8 @@ export function AppProvider({ children }) {
 
     return budgetQueueRef.current.save(key, newEdit, async (edit) => {
       const error = await writeBudgetAmount(userId, edit)
+      // Clicking Sign out also ends the typing, so give that click time to arrive
+      if (error) await new Promise(resolve => setTimeout(resolve, 1000))
       let stored = error ? undefined : edit.amount
       if (error && leavingRef.current) {
         // The page is closing, which cancels the request. Leave the edit stored for the
@@ -1178,6 +1180,8 @@ export function AppProvider({ children }) {
       }
       // With no reply the write may still have landed, so look before undoing it
       if (isNoReply(error)) stored = await readBudgetAmount(userId, edit)
+      // Signed out before it was saved: leave the edit stored for this user's next sign-in
+      if (error && sessionGuard.isSignedOut()) return false
       const ok = stored !== undefined && isSameAmount(stored, edit.amount)
 
       if (userIdRef.current !== userId) return ok
@@ -1224,6 +1228,8 @@ export function AppProvider({ children }) {
   const copyBudget = useCallback(async (fromKey, toKey) => {
     if (blocked()) return false
     return budgetQueueRef.current.runAlone(async () => {
+      // copy_budget works on whoever is signed in, which may have changed in the queue
+      if (userIdRef.current !== user.id) return false
       const { data, error } = await supabase.rpc('copy_budget', { from_month: fromKey, to_month: toKey })
       if (error) {
         return failSave('copy-budget', "Couldn't copy the budget", error, { reload: reloadBudgets })

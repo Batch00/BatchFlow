@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useAuth } from '../context/AuthContext'
 import { LogoMark } from '../components/common/Logo'
+import { REQUEST_ACCESS_ENABLED } from '../config'
 
 export default function Auth() {
   const { signIn, signInAsDemo } = useAuth()
@@ -111,7 +112,9 @@ export default function Auth() {
         )}
 
         <p className="text-center text-xs text-slate-400 dark:text-slate-500 mt-5">
-          BatchFlow is invite-only. Contact the administrator to request access.
+          {REQUEST_ACCESS_ENABLED
+            ? 'BatchFlow is invite-only. Contact the administrator to request access.'
+            : 'This is a personal app, so sign-ups are closed. Try the demo to look around.'}
         </p>
 
       </div>
