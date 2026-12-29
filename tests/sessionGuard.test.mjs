@@ -117,6 +117,29 @@ test('a refresh that is still being retried leaves the next person signed in', a
   app.items.delete(KEY) // lets the retries stop, so the test can end
 })
 
+for (const status of [429, 500]) {
+  test(`a ${status} during a token refresh keeps the session, and the retry works`, async () => {
+    let failing = true
+    const app = setup(makeSession('a', { expired: true }), async () =>
+      failing ? json({ msg: 'x' }, status) : json(makeSession('a', { refreshToken: 'a-2' })))
+    await wait(100)
+    assert.ok(app.calls.length >= 1)
+    assert.equal(app.storedUser(), 'a')
+    assert.equal(app.guard.hasSession(), true)
+    failing = false
+    assert.equal((await app.client.auth.getSession()).data.session.refresh_token, 'a-2')
+    assert.ok(!app.events.some(([event]) => event === 'SIGNED_OUT'))
+  })
+}
+
+test('a refused refresh still signs out', async () => {
+  const app = setup(makeSession('a', { expired: true }), async () =>
+    json({ error_code: 'refresh_token_not_found', msg: 'x' }, 400))
+  assert.equal((await app.client.auth.getSession()).data.session, null)
+  assert.equal(app.storedUser(), null)
+  assert.equal(app.guard.hasSession(), false)
+})
+
 test('another tab cannot store an ended session, but a new sign-in works', async () => {
   const app = setup(makeSession('a'), offline)
   await app.guard.signOut(app.client.auth)

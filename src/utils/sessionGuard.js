@@ -7,6 +7,8 @@
 //   another one cannot sign the device back in;
 // - requests still waiting for the ended session are cut off, so they cannot remove
 //   the session of whoever signs in next.
+//
+// It also keeps the session when a token refresh fails with a temporary server error.
 
 const ENDED_KEY = 'batchflow:endedSessions' // ids only, never tokens
 const ENDED_LIMIT = 10
@@ -91,6 +93,12 @@ export function createSessionGuard({ storage, storageKey, fetch, timeout = SIGN_
     // True while signing out and once no session is stored
     isSignedOut: () => signingOut !== null || !readSession(),
 
+    // True while this device holds a session, even one that can't be refreshed right now
+    hasSession() {
+      const session = readSession()
+      return session !== null && !isEnded(session)
+    },
+
     // Always ends with no session on this device. Never rejects.
     signOut(auth) {
       signingOut ??= runSignOut(auth).finally(() => { signingOut = null })
@@ -131,7 +139,13 @@ export function createSessionGuard({ storage, storageKey, fetch, timeout = SIGN_
       const cutOff = new Promise(resolve => { cut = () => resolve(sessionGone()) })
       waiting.add(cut)
       try {
-        return await Promise.race([fetch(input, init), cutOff])
+        const response = await Promise.race([fetch(input, init), cutOff])
+        // supabase-js deletes the session when a refresh fails with a 500 or a rate
+        // limit. Both are temporary, so report them as 503, which it retries.
+        if (isRefresh && (response.status === 429 || response.status >= 500)) {
+          return new Response(null, { status: 503 })
+        }
+        return response
       } finally {
         waiting.delete(cut)
       }

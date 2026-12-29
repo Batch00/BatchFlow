@@ -13,6 +13,7 @@ import Calendar from './views/Calendar'
 import Settings from './views/Settings'
 import Auth from './views/Auth'
 import SetPassword from './views/SetPassword'
+import CantConnect from './views/CantConnect'
 import UpdateNotifier from './components/UpdateNotifier'
 
 // Reads the user's defaultPage preference and redirects away from '/' if set.
@@ -51,11 +52,11 @@ function AppRoutes() {
 }
 
 export default function App() {
-  const { user, loading: authLoading, needsPasswordSetup } = useAuth()
+  const { user, loading: authLoading, cantConnect, needsPasswordSetup } = useAuth()
 
   // Hold render until Supabase has restored the session from localStorage.
   // This prevents a flash of the login page on every refresh.
-  if (authLoading) return null
+  if (authLoading && !cantConnect) return null
 
   return (
     <>
@@ -64,7 +65,9 @@ export default function App() {
         ? <SetPassword />
         : user
           ? <AppRoutes />
-          : <Auth />
+          : cantConnect
+            ? <CantConnect />
+            : <Auth />
       }
     </>
   )
